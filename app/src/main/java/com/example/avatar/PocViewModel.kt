@@ -1,0 +1,373 @@
+package com.example.avatar
+
+import android.app.Application
+import android.content.Context
+import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.viewModelScope
+import com.example.avatar.asr.VoiceRecognizer
+import com.example.avatar.audio.AudioCapture
+import com.example.avatar.avatar.DuixAvatar
+import com.example.avatar.llm.CloudLlm
+import com.example.avatar.llm.TutorLlm
+import com.example.avatar.llm.TutorPrompt
+import com.example.avatar.setup.ModelSetup
+import com.example.avatar.text.SentenceChunker
+import com.example.avatar.tts.KokoroTts
+import com.example.avatar.tts.PlatformTts
+import com.example.avatar.tts.TtsEngine
+import java.io.File
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.onEach
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+
+sealed interface PocState {
+    data class SettingUp(val label: String, val percent: Int) : PocState
+    data object AvatarLoading : PocState
+    data object Ready : PocState
+    data object Listening : PocState
+    data object Thinking : PocState
+    data object Speaking : PocState
+    data class Error(val message: String) : PocState
+}
+
+class PocViewModel(app: Application) : AndroidViewModel(app) {
+
+    // ---- Settings (persisted; dropdowns in the UI) ----
+
+    private val prefs = app.getSharedPreferences("settings", Context.MODE_PRIVATE)
+
+    val llmModels = listOf(
+        "Haiku 4.5 — fast, cheap" to "claude-haiku-4-5",
+        "Sonnet 5 — smarter" to "claude-sonnet-5",
+        "Opus 4.8 — smartest" to "claude-opus-4-8",
+    )
+    val voices = listOf(
+        "Nicole (soft)" to 2,
+        "Bella (warm)" to 1,
+        "Sarah" to 3,
+        "Sky" to 4,
+        "Default (af)" to 0,
+        "Emma (British)" to 7,
+        "Isabella (British)" to 8,
+        "Adam (male)" to 5,
+        "Michael (male)" to 6,
+        "George (British male)" to 9,
+        "Lewis (British male)" to 10,
+    )
+    val avatars = listOf(
+        "Lily" to "${BuildConfig.MODEL_BASE_URL}/Lily.zip",
+        "Bendi" to "${BuildConfig.MODEL_BASE_URL}/bendi3_20240518.zip",
+    )
+
+    private val _llmModel =
+        MutableStateFlow(prefs.getString("llmModel", llmModels.first().second)!!)
+    val llmModel: StateFlow<String> = _llmModel.asStateFlow()
+
+    private val _voice = MutableStateFlow(prefs.getInt("voice", voices.first().second))
+    val voice: StateFlow<Int> = _voice.asStateFlow()
+
+    private val _avatarUrl =
+        MutableStateFlow(prefs.getString("avatarUrl", avatars.first().second)!!)
+    val avatarUrl: StateFlow<String> = _avatarUrl.asStateFlow()
+
+    // ---- Pipeline pieces ----
+
+    private val _state = MutableStateFlow<PocState>(PocState.SettingUp("Checking models", 0))
+    val state: StateFlow<PocState> = _state.asStateFlow()
+
+    private val _avatar = MutableStateFlow(DuixAvatar(app, _avatarUrl.value))
+    val avatar: StateFlow<DuixAvatar> = _avatar.asStateFlow()
+
+    private val llm: TutorLlm = CloudLlm(BuildConfig.ANTHROPIC_API_KEY)
+
+    // Kokoro neural voice when its model is on the phone, else platform TTS.
+    private val tts: TtsEngine =
+        if (KokoroTts.isModelPresent(app)) KokoroTts(app) else PlatformTts(app)
+    private val audioCapture = AudioCapture()
+    private val asr = VoiceRecognizer(app)
+    private val chunker = SentenceChunker()
+    private var conversationJob: Job? = null
+
+    /** True once avatar model files exist locally; gates rendering the avatar view. */
+    private val _modelsReady = MutableStateFlow(ModelSetup.isReady(app, _avatarUrl.value))
+    val modelsReady: StateFlow<Boolean> = _modelsReady.asStateFlow()
+
+    /** "" until loaded; user-facing hint when the LLM file is missing. */
+    private val _llmStatus = MutableStateFlow("LLM: loading…")
+    val llmStatus: StateFlow<String> = _llmStatus.asStateFlow()
+    private val _llmReady = MutableStateFlow(false)
+    val llmReady: StateFlow<Boolean> = _llmReady.asStateFlow()
+
+    /** Streaming tutor reply shown as caption. */
+    private val _reply = MutableStateFlow("")
+    val reply: StateFlow<String> = _reply.asStateFlow()
+
+    /** Last transcript of the user's speech. */
+    private val _transcript = MutableStateFlow("")
+    val transcript: StateFlow<String> = _transcript.asStateFlow()
+
+    private val _asrStatus = MutableStateFlow("ASR: loading…")
+    val asrStatus: StateFlow<String> = _asrStatus.asStateFlow()
+
+    private val _ttsStatus = MutableStateFlow("Voice: loading…")
+    val ttsStatus: StateFlow<String> = _ttsStatus.asStateFlow()
+    private val _asrReady = MutableStateFlow(false)
+    val asrReady: StateFlow<Boolean> = _asrReady.asStateFlow()
+
+    /** True while the hands-free conversation loop is running. */
+    private val _conversationOn = MutableStateFlow(false)
+    val conversationOn: StateFlow<Boolean> = _conversationOn.asStateFlow()
+
+    private val history = mutableListOf<TutorPrompt.Turn>()
+
+    init {
+        (llm as? CloudLlm)?.model = _llmModel.value
+        (tts as? KokoroTts)?.speakerId = _voice.value
+
+        viewModelScope.launch {
+            try {
+                if (!_modelsReady.value) {
+                    ModelSetup.ensureModels(getApplication(), _avatarUrl.value) { p ->
+                        _state.value = PocState.SettingUp(p.label, p.percent)
+                    }
+                    _modelsReady.value = true
+                }
+                _state.value = PocState.AvatarLoading
+                _avatar.value.prepare()
+                _state.value = PocState.Ready
+            } catch (e: Exception) {
+                _state.value = PocState.Error(e.message ?: "Setup failed")
+            }
+        }
+        viewModelScope.launch {
+            if (BuildConfig.ANTHROPIC_API_KEY.isBlank()) {
+                _llmStatus.value = "LLM: add anthropicApiKey to local.properties and rebuild"
+                return@launch
+            }
+            try {
+                llm.load()
+                _llmStatus.value = "LLM: ${llm.name} ready"
+                _llmReady.value = true
+            } catch (e: Exception) {
+                _llmStatus.value = "LLM: ${e.message}"
+            }
+        }
+        viewModelScope.launch {
+            try {
+                tts.load()
+                _ttsStatus.value = "Voice: ${tts.name}"
+            } catch (e: Exception) {
+                _ttsStatus.value = "Voice: ${e.message}"
+            }
+        }
+        viewModelScope.launch {
+            if (!VoiceRecognizer.isModelPresent(getApplication())) {
+                _asrStatus.value = "ASR model missing — adb push device-models/moonshine-base/"
+                return@launch
+            }
+            try {
+                asr.load()
+                _asrStatus.value = "ASR: ready"
+                _asrReady.value = true
+            } catch (e: Exception) {
+                _asrStatus.value = "ASR: ${e.message}"
+            }
+        }
+    }
+
+    // ---- Settings selection ----
+
+    fun selectLlmModel(modelId: String) {
+        _llmModel.value = modelId
+        prefs.edit().putString("llmModel", modelId).apply()
+        (llm as? CloudLlm)?.model = modelId
+    }
+
+    fun selectVoice(speakerId: Int) {
+        _voice.value = speakerId
+        prefs.edit().putInt("voice", speakerId).apply()
+        (tts as? KokoroTts)?.speakerId = speakerId
+    }
+
+    /**
+     * Swaps the Duix avatar: downloads the bundle if missing (local server),
+     * releases the old DUIX instance, and emits a new one — the UI recreates
+     * the render view (Duix render surfaces are single-use) and re-attaches.
+     */
+    fun selectAvatar(url: String) {
+        if (url == _avatarUrl.value || _state.value != PocState.Ready) return
+        _avatarUrl.value = url
+        prefs.edit().putString("avatarUrl", url).apply()
+        viewModelScope.launch {
+            try {
+                ModelSetup.ensureModels(getApplication(), url) { p ->
+                    _state.value = PocState.SettingUp(p.label, p.percent)
+                }
+                _state.value = PocState.AvatarLoading
+                _avatar.value.release()
+                _avatar.value = DuixAvatar(getApplication(), url) // UI re-attaches
+                _avatar.value.prepare()
+                _state.value = PocState.Ready
+            } catch (e: Exception) {
+                _state.value = PocState.Error(e.message ?: "Avatar switch failed")
+            }
+        }
+    }
+
+    /**
+     * Phase 4: hands-free loop — listen, transcribe, respond, speak, repeat.
+     * Mic is only consumed while Listening (no barge-in in the POC).
+     * Caller must hold RECORD_AUDIO permission.
+     */
+    fun startConversation() {
+        if (_conversationOn.value || !_llmReady.value || !_asrReady.value) return
+        if (_state.value != PocState.Ready) return
+        _conversationOn.value = true
+        conversationJob = viewModelScope.launch {
+            try {
+                while (isActive) {
+                    _state.value = PocState.Listening
+                    _transcript.value = ""
+                    val heard = asr.listenOnce(audioCapture.frames())
+                    if (heard.isBlank()) continue
+                    _transcript.value = heard
+                    runTurn(heard)
+                }
+            } catch (e: CancellationException) {
+                throw e // normal stop — never report cancellation as an error
+            } catch (e: Exception) {
+                _state.value = PocState.Error(e.message ?: "Conversation failed")
+                _conversationOn.value = false
+            }
+        }
+    }
+
+    fun stopConversation() {
+        conversationJob?.cancel()
+        conversationJob = null
+        _conversationOn.value = false
+        _avatar.value.interrupt()
+        _state.value = PocState.Ready
+    }
+
+    /** Phase 1 checkpoint: avatar speaks a bundled 16k mono WAV. */
+    fun speakTest() {
+        if (_state.value != PocState.Ready) return
+        viewModelScope.launch {
+            _state.value = PocState.Speaking
+            try {
+                val wav = withContext(Dispatchers.IO) { copyAssetWav() }
+                _avatar.value.speakWav(wav.absolutePath)
+            } catch (e: Exception) {
+                _state.value = PocState.Error(e.message ?: "Playback failed")
+                return@launch
+            }
+            _state.value = PocState.Ready
+        }
+    }
+
+    /** Phases 2+3: typed text → LLM reply → TTS → avatar speaks it. */
+    fun sendText(userText: String) {
+        val text = userText.trim()
+        if (text.isEmpty() || !_llmReady.value || _state.value != PocState.Ready) return
+        viewModelScope.launch {
+            try {
+                runTurn(text)
+                _state.value = PocState.Ready
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                _state.value = PocState.Error(e.message ?: "Turn failed")
+            }
+        }
+    }
+
+    /**
+     * One turn, sentence-pipelined: the avatar starts speaking sentence 1
+     * while the LLM is still generating sentence 2 and TTS pre-synthesizes
+     * the next sentence during playback.
+     */
+    private suspend fun runTurn(text: String) = coroutineScope {
+        _state.value = PocState.Thinking
+        _reply.value = ""
+
+        val sentences = Channel<String>(Channel.BUFFERED)
+        val producer = launch {
+            try {
+                chunker.chunk(
+                    llm.generate(text, history)
+                        .onEach { delta -> _reply.value += delta },
+                ).collect { sentences.send(it) }
+            } finally {
+                sentences.close()
+            }
+        }
+
+        if (tts.canStream) {
+            // Streaming path: audio chunks play while synthesis runs.
+            for (sentence in sentences) {
+                val speakable = stripUnspeakable(sentence)
+                if (speakable.isBlank()) continue
+                _state.value = PocState.Speaking
+                _avatar.value.speakStream(tts.synthesizeStream(speakable))
+            }
+        } else {
+            // WAV path (platform TTS): synthesize one sentence ahead.
+            val wavs = Channel<File>(capacity = 1)
+            val synthesizer = launch {
+                try {
+                    var i = 0
+                    for (sentence in sentences) {
+                        val speakable = stripUnspeakable(sentence)
+                        if (speakable.isBlank()) continue
+                        wavs.send(tts.synthesizeTo16kWav(speakable, workDir(), tag = "_${i++ % 4}"))
+                    }
+                } finally {
+                    wavs.close()
+                }
+            }
+            for (wav in wavs) {
+                _state.value = PocState.Speaking
+                _avatar.value.speakWav(wav.absolutePath)
+            }
+            synthesizer.join()
+        }
+        producer.join()
+
+        history += TutorPrompt.Turn(text, _reply.value.trim())
+    }
+
+    /** Drop emojis/symbols the TTS would read aloud awkwardly. */
+    private fun stripUnspeakable(text: String): String =
+        text.replace(Regex("[\\p{So}\\p{Sk}\\p{Cs}\\p{Co}]+"), " ").trim()
+
+    private fun workDir(): File = getApplication<Application>().cacheDir
+
+    private fun copyAssetWav(): File {
+        val app = getApplication<Application>()
+        val out = File(app.cacheDir, "test.wav")
+        if (!out.exists()) {
+            app.assets.open("wav/test.wav").use { input ->
+                out.outputStream().use { input.copyTo(it) }
+            }
+        }
+        return out
+    }
+
+    override fun onCleared() {
+        conversationJob?.cancel()
+        _avatar.value.release()
+        llm.close()
+        tts.close()
+        asr.close()
+    }
+}
