@@ -74,10 +74,17 @@ class DuixAvatar(
         val done = CompletableDeferred<Unit>()
         playbackDone = done
         val d = duix ?: return
+        val t0 = android.os.SystemClock.elapsedRealtime()
+        fun ms() = android.os.SystemClock.elapsedRealtime() - t0
         d.startPush()
         var bytesPushed = 0
+        var firstChunk = true
         try {
             pcm.collect { frame ->
+                if (firstChunk) {
+                    android.util.Log.i("PipeTiming", "speakStream: first pcm chunk at +${ms()}ms")
+                    firstChunk = false
+                }
                 val bytes = frame.toLittleEndianBytes()
                 // Duix wants small chunks; 3200 bytes = 100ms @16kHz PCM16
                 var offset = 0
@@ -94,7 +101,17 @@ class DuixAvatar(
         } finally {
             d.stopPush()
         }
+        val pushDone = ms()
+        // 32 bytes per ms of audio @16kHz PCM16
+        android.util.Log.i(
+            "PipeTiming",
+            "speakStream: push finished at +${pushDone}ms, ${bytesPushed}B = ${bytesPushed / 32}ms of audio",
+        )
         if (bytesPushed > 0) done.await()
+        android.util.Log.i(
+            "PipeTiming",
+            "speakStream: play.end at +${ms()}ms (waited ${ms() - pushDone}ms after push)",
+        )
         playbackDone = null
     }
 
@@ -106,6 +123,16 @@ class DuixAvatar(
             out[i * 2 + 1] = ((v shr 8) and 0xFF).toByte()
         }
         return out
+    }
+
+    /**
+     * Best-effort emotional gesture: plays a random motion clip if the
+     * avatar bundle ships motion regions (many public bundles don't —
+     * then this is a harmless no-op). Logged for observability.
+     */
+    fun gesture() {
+        runCatching { duix?.startRandomMotion(true) }
+            .onFailure { android.util.Log.w("DuixAvatar", "gesture failed: ${it.message}") }
     }
 
     /** Stops current playback (barge-in / cancel). */

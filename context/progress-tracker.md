@@ -155,6 +155,80 @@ Note: run the app once before step 1–2 so the app-private
   Moonshine persist in app storage across restarts and app updates;
   the HTTP server is only hit when a selected avatar isn't cached.
 
+## UI overhaul: full-screen avatar (2026-07-10)
+
+- `PocScreen` rewritten from a stacked Column (avatar was squeezed
+  into a small strip) to the overlay layout from `ui-context.md`:
+  full-bleed `DUIXTextureView` (DUIXRenderer's default CROP scale
+  fills the screen), captions + state + controls float over a
+  bottom black gradient scrim (fixed white-on-scrim text colors,
+  theme-independent), tiny diagnostics line pinned top.
+- Settings (Model/Voice/Ears/Avatar dropdowns + Test speak) are
+  collapsed behind a ⚙ toggle next to "Start talking" (text glyph —
+  material-icons is not a dependency). Reply caption capped at
+  96dp, auto-scrolls; transcript max 2 lines.
+- Verified on device via screenshot: avatar full-screen, controls
+  legible, Start talking enabled.
+
+## Phone re-setup after data wipe (2026-07-10)
+
+- The app's `files/` dir was wiped (reinstall/clear) — all
+  adb-pushed models were gone, which disabled "Start talking"
+  (`asrReady=false`). Re-pushed from `device-models/`: moonshine-base,
+  sensevoice, whisper-small, and Kokoro — note Kokoro now lives at
+  `files/models/kokoro-multi/` (pushed from
+  `device-models/kokoro-multi/`; the old `kokoro/` dir is obsolete).
+  Re-ran `adb reverse tcp:8000 tcp:8000`. Duix bundles re-download
+  themselves via the model server.
+
+## Inter-sentence silence investigation + pipeline fix (2026-07-10)
+
+- User-reported 10–20s dead air between sentences. Instrumented every
+  stage boundary (logcat tag `PipeTiming`, left in the code).
+- **Findings** (measured on device, same test prompt):
+  - Duix acquitted: `play.end` fires at true audible end (earlier
+    "fires at push-completion" note was wrong for this bundle).
+  - sherpa's Kokoro `generateWithCallback` is NOT streaming per chunk —
+    all audio for a text unit arrives in one burst at the END of that
+    unit's synthesis (callback granularity = whole text segment).
+  - Kokoro multi int8 synthesizes at **~2.2–2.6× slower than
+    real-time** on the Oppo (4 threads). numThreads=6 is WORSE
+    (~2.8–3.3×, contention with the Duix render thread) — keep 4.
+  - Old pipeline synthesized whole sentences with zero lookahead →
+    gap = full synthesis time of the next sentence (matched: 14–34s).
+- **Fix** (in `runTurn` streaming path + `SentenceChunker.clauses()`):
+  clause-sized synthesis units (split at commas/semicolons/dashes,
+  min 4 / max 16 words), synthesize-ahead into a `Channel(8)` PCM
+  queue, and ONE continuous Duix push session per reply (single
+  play.end wait; per-segment 1s-padding eliminated).
+- **Result**: gaps now ~4–10s per clause (was 10–20s per sentence),
+  pipeline fully dense (synth never idles). Remaining gaps are purely
+  the 2.3× synthesis deficit — cannot be pipelined away on-device.
+- **Open**: to reach gapless speech, either (a) a faster TTS model —
+  Piper/VITS via the same sherpa `OfflineTts` runs well above
+  real-time on phone CPUs at lower voice quality, (b) cloud TTS
+  (ElevenLabs) behind `TtsEngine`, or (c) prompt Claude for shorter
+  replies to shrink total dead air. Kokoro-multi is already int8;
+  kokoro-en-v0_19 (fp32, bigger) would be slower, not faster.
+
+## Piper TTS added as selectable fast voice (2026-07-10)
+
+- `tts/PiperTts.kt`: VITS/Piper engine via the same sherpa `OfflineTts`
+  API (`OfflineTtsVitsModelConfig`), model `en_US-hfc_female-medium`
+  (22.05kHz, single speaker, numThreads=2), staged in
+  `device-models/piper/`, pushed to `files/models/piper/`.
+- Wired as a **pseudo-voice** in the existing Voice dropdown
+  ("Piper (fast, gapless)", sentinel id -1) — Kokoro voices untouched;
+  `PocViewModel.activeTts()` routes each turn to the selected engine.
+  Both engines load at startup (status: "Voice: Kokoro + Piper").
+- **Measured (same test prompt): Piper runs ~5x FASTER than
+  real-time** (e.g. 861ms compute for 4.5s audio). Entire 21.7s reply
+  synthesized by +7.9s; playback continuous start to finish —
+  **zero inter-clause gaps**. First audio +3.1s (LLM-latency bound).
+- Trade-off: Piper's voice is flatter than Kokoro; Hindi routing is
+  skipped for Piper (English-only model). User picks per preference:
+  Kokoro = prettier voice with gaps, Piper = plain voice, gapless.
+
 ## Gotcha: sherpa-onnx JNI callbacks × Kotlin 2.x (fixed 2026-07-09)
 
 - Passing a Kotlin **lambda** to `OfflineTts.generateWithCallback` crashes

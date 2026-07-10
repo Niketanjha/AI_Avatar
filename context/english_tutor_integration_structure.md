@@ -516,3 +516,6 @@ Given your CertifyCorClient KMP work, the natural split:
 - **`iosMain`:** parallel `expect`/`actual` impls — Moonshine (Swift/C++ core), LiteRT-LM iOS Swift API, Kokoro (CoreML, runs on the Neural Engine), Duix iOS SDK, AVAudioEngine for capture with `voiceProcessing` (iOS AEC).
 
 The orchestrator and all pipeline logic stay shared; only the four adapters + audio I/O are platform-specific. That's the whole point of the interface-first design.
+
+## To run a server
+cd device-models/duix && python3 -m http.server 800

@@ -30,7 +30,11 @@ class CloudLlm(private val apiKey: String) : TutorLlm {
             .build()
     }
 
-    override fun generate(userText: String, history: List<TutorPrompt.Turn>): Flow<String> =
+    override fun generate(
+        userText: String,
+        history: List<TutorPrompt.Turn>,
+        mood: String?,
+    ): Flow<String> =
         flow {
             val c = checkNotNull(client) { "CloudLlm.load() not called" }
 
@@ -52,7 +56,11 @@ class CloudLlm(private val apiKey: String) : TutorLlm {
                         .build(),
                 )
             }
-            builder.addUserMessage(userText)
+            // Mood hint rides on the outgoing message only; history stays clean.
+            val outgoing =
+                if (mood != null) "$userText\n[the user sounds ${mood.lowercase()}]"
+                else userText
+            builder.addUserMessage(outgoing)
 
             c.messages().createStreaming(builder.build()).use { streamResponse ->
                 val events = streamResponse.stream().iterator()

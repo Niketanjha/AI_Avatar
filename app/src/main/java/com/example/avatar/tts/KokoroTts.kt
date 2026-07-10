@@ -15,9 +15,10 @@ import kotlinx.coroutines.withContext
 
 /**
  * Kokoro neural TTS via sherpa-onnx — natural voices, fully offline.
+ * Uses the multi-lang v1.0 int8 model (English + Hindi + more).
  * Model files are not bundled; push once with:
- *   adb push device-models/kokoro-en-v0_19/. \
- *     /storage/emulated/0/Android/data/com.example.avatar/files/models/kokoro/
+ *   adb push device-models/kokoro-multi/. \
+ *     /storage/emulated/0/Android/data/com.example.avatar/files/models/kokoro-multi/
  *
  * Kokoro outputs 24kHz float samples; we resample to the 16kHz mono
  * 16-bit WAV Duix needs.
@@ -26,41 +27,58 @@ class KokoroTts(private val context: Context) : TtsEngine {
 
     override val name = "Kokoro"
 
-    /**
-     * Voice (speaker id) for kokoro-en-v0_19 — switchable at runtime:
-     * 0 af, 1 af_bella, 2 af_nicole, 3 af_sarah, 4 af_sky,
-     * 5 am_adam, 6 am_michael, 7 bf_emma, 8 bf_isabella,
-     * 9 bm_george, 10 bm_lewis.
-     */
+    /** Voice (speaker id), switchable at runtime — see PocViewModel.voices. */
     @Volatile
-    var speakerId: Int = 2 // af_nicole (soft/breathy)
+    var speakerId: Int = DEFAULT_VOICE
 
     companion object {
         const val SPEED = 0.92f // slightly slower reads as more sultry
 
+        // kokoro-multi-lang-v1_0 speaker ids (authoritative source:
+        // sherpa-onnx scripts/kokoro/v1.0/generate_voices_bin.py):
+        // 0..10 af_ (alloy aoede bella heart jessica kore nicole nova river
+        // sarah sky), 11..19 am_, 20..23 bf_ (alice emma isabella lily),
+        // 24..27 bm_, 28 ef_dora, 29 em_alex, 30 ff_siwis,
+        // 31 hf_alpha, 32 hf_beta, 33 hm_omega, 34 hm_psi,
+        // 35..36 if/im, 37..41 jf/jm, 42..44 pf/pm, 45..52 zf/zm.
+        const val DEFAULT_VOICE = 6 // af_nicole (soft/breathy)
+        const val HINDI_VOICE = 32 // hf_beta
+
         fun modelDir(context: Context): File =
-            File(context.getExternalFilesDir("models"), "kokoro")
+            File(context.getExternalFilesDir("models"), "kokoro-multi")
 
         fun isModelPresent(context: Context): Boolean =
-            File(modelDir(context), "model.onnx").exists()
+            File(modelDir(context), "tokens.txt").exists()
     }
 
     private var tts: OfflineTts? = null
 
     override suspend fun load(): Unit = withContext(Dispatchers.IO) {
         val dir = modelDir(context)
-        check(File(dir, "model.onnx").exists()) {
+        // int8 packages ship model.int8.onnx; tolerate model.onnx too.
+        val modelFile = listOf("model.int8.onnx", "model.onnx")
+            .map { File(dir, it) }.firstOrNull { it.exists() }
+        checkNotNull(modelFile) {
             "Kokoro model not found at ${dir.absolutePath} — push it via adb first"
         }
+        // Multi-lang v1.x needs the lexicons (en/zh) + jieba dict dir in
+        // addition to espeak-ng-data; non-listed langs (incl. Hindi) go
+        // through espeak G2P.
+        val lexicons = dir.listFiles { f -> f.name.startsWith("lexicon") && f.name.endsWith(".txt") }
+            ?.joinToString(",") { it.absolutePath } ?: ""
+        val dictDir = File(dir, "dict").takeIf { it.isDirectory }?.absolutePath ?: ""
+
         tts = OfflineTts(
             assetManager = null, // load from file paths, not assets
             config = OfflineTtsConfig(
                 model = OfflineTtsModelConfig(
                     kokoro = OfflineTtsKokoroModelConfig(
-                        model = File(dir, "model.onnx").absolutePath,
+                        model = modelFile.absolutePath,
                         voices = File(dir, "voices.bin").absolutePath,
                         tokens = File(dir, "tokens.txt").absolutePath,
                         dataDir = File(dir, "espeak-ng-data").absolutePath,
+                        lexicon = lexicons,
+                        dictDir = dictDir,
                     ),
                     numThreads = 4,
                 ),
@@ -77,16 +95,28 @@ class KokoroTts(private val context: Context) : TtsEngine {
     override fun synthesizeStream(text: String): Flow<ShortArray> = channelFlow {
         val engine = checkNotNull(tts) { "KokoroTts.load() not called" }
         val sourceRate = engine.sampleRate()
+        val t0 = android.os.SystemClock.elapsedRealtime()
 
         // Must be an explicit object, NOT a lambda: sherpa's JNI looks up the
         // specialized method `invoke([F)Ljava/lang/Integer;`, which Kotlin 2.x
         // invokedynamic lambdas don't generate (crashes with NoSuchMethodError).
         val callback = object : Function1<FloatArray, Int> {
+            var first = true
+            var samples16k = 0
             override fun invoke(chunk: FloatArray): Int {
                 val pcm = ShortArray(chunk.size) { i ->
                     (chunk[i].coerceIn(-1f, 1f) * 32767f).toInt().toShort()
                 }
-                val result = trySendBlocking(WavUtil.resampleChunkTo16k(pcm, sourceRate))
+                val resampled = WavUtil.resampleChunkTo16k(pcm, sourceRate)
+                if (first) {
+                    first = false
+                    android.util.Log.i(
+                        "PipeTiming",
+                        "synth: first chunk after ${android.os.SystemClock.elapsedRealtime() - t0}ms",
+                    )
+                }
+                samples16k += resampled.size
+                val result = trySendBlocking(resampled)
                 return if (result.isSuccess) 1 else 0 // 0 stops generation on cancel
             }
         }
@@ -97,6 +127,11 @@ class KokoroTts(private val context: Context) : TtsEngine {
                 sid = speakerId,
                 speed = SPEED,
                 callback = callback,
+            )
+            android.util.Log.i(
+                "PipeTiming",
+                "synth: done in ${android.os.SystemClock.elapsedRealtime() - t0}ms " +
+                    "for ${callback.samples16k / 16}ms of audio (\"${text.take(40)}…\")",
             )
         }
     }.flowOn(Dispatchers.Default)
