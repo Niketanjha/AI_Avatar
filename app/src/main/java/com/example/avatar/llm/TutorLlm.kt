@@ -13,6 +13,14 @@ interface TutorLlm : AutoCloseable {
     /** Prepares the backend. Throws if it can't run (missing model/key). */
     suspend fun load()
 
-    /** Streams reply text deltas for one conversation turn. */
-    fun generate(userText: String, history: List<TutorPrompt.Turn>): Flow<String>
+    /**
+     * Streams reply text deltas for one conversation turn.
+     * [mood] is an optional detected-emotion hint (e.g. "happy") that
+     * shapes tone; it is not stored in history.
+     */
+    fun generate(
+        userText: String,
+        history: List<TutorPrompt.Turn>,
+        mood: String? = null,
+    ): Flow<String>
 }

@@ -57,17 +57,27 @@ the avatar/caption UI has no Material equivalent.
 
 ## Settings Controls
 
-- One row of three equal-width dropdowns (Model / Voice / Avatar)
-  between the status line and the text input — `OutlinedButton` +
-  `DropdownMenu` (`SettingDropdown` composable in MainActivity).
+- Collapsed by default behind a ⚙ text-glyph `IconButton` next to
+  "Start talking" (material-icons is deliberately NOT a dependency).
+- When expanded: two rows of equal-width dropdowns (Model / Voice,
+  Ears / Avatar) plus a full-width "Test speak" button —
+  `OutlinedButton` + `DropdownMenu` (`SettingDropdown` in
+  MainActivity). The Voice list includes the "Piper (fast, gapless)"
+  pseudo-voice alongside the Kokoro speakers.
 - Enabled only when the pipeline is idle (`PocState.Ready`).
 
 ## Layout Patterns
 
-- **TutorScreen**: full-viewport avatar render surface
-  (`DUIXTextureView` wrapped in `AndroidView`) with a caption
-  overlay anchored near the bottom and a mic/state indicator
-  docked below or overlaid on the caption area.
+- **PocScreen** (implemented 2026-07-10): full-bleed avatar render
+  surface (`DUIXTextureView` in `AndroidView`; DUIXRenderer default
+  CROP scale fills the screen). All chrome floats on top: a tiny
+  diagnostics line pinned top (status-bar padded), and a bottom
+  overlay column on a black vertical-gradient scrim holding captions,
+  state label, collapsible settings, text input, and buttons.
+  Overlay text uses fixed white-on-scrim colors (`ScrimText*` vals in
+  MainActivity) — readable over any avatar, independent of app theme.
+- Reply caption: max height 96dp, auto-scrolls to bottom as deltas
+  stream in; transcript capped at 2 lines with ellipsis.
 - **Captions**: single caption bubble, replaced in place as
   partial transcript → final transcript → tutor reply progress;
   never stack multiple captions.

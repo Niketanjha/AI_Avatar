@@ -38,8 +38,9 @@
 
 ## Audio
 
-- Fixed formats: 16kHz mono PCM16 for capture/ASR/VAD, 24kHz mono
-  for Kokoro output. All conversions live in `core/audio/AudioFormat.kt`.
+- Fixed formats: 16kHz mono PCM16 for capture/ASR/VAD and at every
+  Duix boundary; Kokoro outputs 24kHz, Piper 22.05kHz — all
+  resampling lives in `tts/WavUtil.kt` only.
 - Capture always uses `VOICE_COMMUNICATION` source with explicit
   `AcousticEchoCanceler` and `NoiseSuppressor` enabled when available.
 - Silero VAD frames are 512 samples @16kHz — do not resize buffers
@@ -62,10 +63,16 @@
 
 ## Model Adapters
 
-- Duix and LiteRT-LM API surfaces are unverified (⚠ in the
-  integration doc): confirm exact method names against the
-  installed SDK before writing calls, and keep every such symbol
-  inside `DuixAvatar.kt` / `GemmaLlm.kt` respectively.
+- Keep every SDK symbol inside its one adapter file (Duix →
+  `DuixAvatar.kt`, Anthropic → `CloudLlm.kt`, sherpa-onnx →
+  `KokoroTts.kt` / `PiperTts.kt` / `VoiceRecognizer.kt`). Verify
+  exact method names against the installed SDK source before
+  writing calls (the Duix push API was confirmed from source:
+  `startPush`/`pushPcm`/`stopPush`, 16kHz mono PCM16).
+- TTS engines implement `TtsEngine`; new backends (e.g. a cloud
+  voice) are added as another implementation plus, if user-facing,
+  a pseudo-voice entry in `PocViewModel.voices` — never by
+  branching inside the pipeline.
 - Model file paths are constants near the adapter that loads them;
   asset-vs-downloaded resolution is handled in one place, not
   per-adapter ad hoc.

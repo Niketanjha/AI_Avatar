@@ -15,7 +15,9 @@ LLM runs on-device.
 1. Natural, fast conversation: the avatar starts speaking within a few
    seconds of the user finishing, via LLM token streaming + sentence
    chunking + streaming TTS→avatar audio push.
-2. Natural female voice (Kokoro neural voices, selectable speaker).
+2. Natural female voice — selectable per preference: Kokoro neural
+   speakers (richer voice, audible inter-clause gaps on this
+   hardware) or Piper (flatter voice, fully gapless, ~5x realtime).
 3. High conversational quality at low cost (Claude Haiku 4.5 default,
    ~$0.001/turn; Sonnet/Opus selectable).
 4. User-tunable: model, voice, and avatar switchable from in-app
@@ -42,8 +44,9 @@ LLM runs on-device.
 - Android, physical arm64 device, portrait
 - Cloud LLM: Claude via Anthropic SDK (streaming; Haiku 4.5 default,
   Sonnet 5, Opus 4.8 selectable)
-- On-device: Moonshine ASR + Silero VAD (sherpa-onnx), Kokoro TTS
-  (sherpa-onnx, streaming), Duix avatar rendering
+- On-device: ASR (Moonshine / SenseVoice / Whisper via sherpa-onnx)
+  + Silero VAD, TTS (Kokoro + Piper via sherpa-onnx, streaming,
+  clause-pipelined), Duix avatar rendering
 - Dev-time model delivery via local HTTP server + `adb reverse`
 - Settings dropdowns (model / voice / avatar), persisted
 
