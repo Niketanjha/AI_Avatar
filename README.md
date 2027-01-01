@@ -126,8 +126,26 @@ app/src/main/java/com/example/avatar/
 ├── setup/                 # first-run avatar download
 └── text/                  # SentenceChunker (LLM stream → sentences)
 duix-sdk/                  # Duix Mobile SDK source module (patched for AGP 9)
-context/                   # architecture & progress docs
+backend/                   # AvatarLLM Brain — FastAPI server (separate Python project, see below)
 ```
+
+## Backend (`backend/`)
+
+`backend/` holds **AvatarLLM Brain**, a FastAPI + LangGraph service that will replace the app's direct Claude calls (personas, guardrails, memory, streamed replies, no API key on the device). It is a separate Python project with its own docs — start with `backend/project-overview.md`.
+
+**The app is not wired to it yet** — it still calls Claude directly, so you don't need the backend to run the app.
+
+To run it (needs Docker and [uv](https://docs.astral.sh/uv/)):
+
+```bash
+cd backend
+cp .env.example .env    # then set ANTHROPIC_API_KEY and JWT_SECRET
+make up                 # api + postgres + redis, runs migrations
+curl http://localhost:8000/readyz
+make check              # lint + types + unit tests
+```
+
+The backend API and the avatar model server in step 4 above both use port **8000**. Don't run them at the same time, or serve the models on another port and build with `-PmodelBaseUrl=http://127.0.0.1:8001`.
 
 ## Gotchas (hard-won)
 
