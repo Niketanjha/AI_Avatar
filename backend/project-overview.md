@@ -6,11 +6,12 @@ AvatarLLM Brain is the intelligence backend for the existing AvatarLLM Android
 app (the Android project at the repo root, `../`). The app already runs the
 full voice loop on-device —
 Moonshine ASR + Silero VAD for speech-to-text, Kokoro/Piper for text-to-speech,
-Duix for the lip-synced avatar — and currently calls Claude **directly** with
-an API key baked into the APK (flagged in the app's own docs as "POC-only; must
-move server-side before any distribution").
+Duix for the lip-synced avatar. It used to call Claude **directly** with an API
+key baked into the APK (flagged in the app's own docs as "POC-only; must move
+server-side before any distribution").
 
-Brain is that server-side move, expanded into a real product backend. It is a
+Brain is that server-side move, expanded into a real product backend. The app
+now talks only to Brain and holds no model API key. It is a
 **text-in → streamed-text-out** service: the app sends the user's transcript
 over HTTPS, Brain routes it to the right AI persona, applies guardrails,
 maintains conversation and long-term memory, and streams the reply back
@@ -29,6 +30,7 @@ registration entry, never an architectural change.
 |---|---|---|---|
 | **Counsellor** | `counsellor` | Empathetic supportive conversation. Explicitly *not* a licensed therapist; crisis/self-harm detection with escalation behavior; mandatory audit logging; strictest privacy (never cached, minimal memory). | `strict` |
 | **English Tutor** | `english_tutor` | Conversation practice, grammar correction, vocabulary, CEFR-level-adaptive teaching, progress tracking in Postgres. Revives the app's original (parked) product idea with a model that can actually do it. | `standard` |
+| **Companion** | `companion` | General friendly conversation and everyday help in English, Hindi (Devanagari) or Hinglish — what the app did when it called Claude directly. The app's default persona. | `standard` |
 
 The user can pick a persona explicitly in the app, or omit it and let the
 supervisor router classify the request.
@@ -70,7 +72,7 @@ supervisor router classify the request.
 ### In scope
 
 - The backend service described above, serving the AvatarLLM Android app.
-- Two launch personas (Counsellor, English Tutor) and the machinery to add more.
+- Three launch personas (Counsellor, English Tutor, Companion) and the machinery to add more.
 - Anonymous device-based auth (no user accounts yet).
 - Single-node docker-compose deployment; personal use / handful of testers.
 
