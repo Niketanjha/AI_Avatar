@@ -16,10 +16,12 @@ import com.example.avatar.llm.PrefsAuthStore
 import com.example.avatar.llm.TutorLlm
 import com.example.avatar.setup.ModelSetup
 import com.example.avatar.text.SentenceChunker
-import com.example.avatar.tts.KokoroTts
-import com.example.avatar.tts.PiperTts
 import com.example.avatar.tts.PlatformTts
+import com.example.avatar.tts.SherpaTts
 import com.example.avatar.tts.TtsEngine
+import com.example.avatar.tts.Voice
+import com.example.avatar.tts.VoiceModel
+import com.example.avatar.tts.Voices
 import java.io.File
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -33,6 +35,8 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
@@ -53,26 +57,11 @@ class PocViewModel(app: Application) : AndroidViewModel(app) {
 
     private val prefs = app.getSharedPreferences("settings", Context.MODE_PRIVATE)
 
-    /** Sentinel voice id: routes synthesis to the Piper engine. */
-    private val piperVoice = -1
+    private val modelsDir: File = app.getExternalFilesDir("models")!!
 
-    // kokoro-multi-lang-v1_0 speaker ids (see KokoroTts companion),
-    // plus the Piper engine as a pseudo-voice when its model is present.
-    val voices = listOfNotNull(
-        "Nicole (soft)" to 6,
-        "Bella (warm)" to 2,
-        "Heart" to 3,
-        "Nova" to 7,
-        "Sarah" to 9,
-        "Sky" to 10,
-        "Emma (British)" to 21,
-        "Isabella (British)" to 22,
-        "Alpha (Hindi)" to 31,
-        "Beta (Hindi)" to 32,
-        "Adam (male)" to 11,
-        "Michael (male)" to 16,
-        if (PiperTts.isModelPresent(app)) "Piper (fast, gapless)" to piperVoice else null,
-    )
+    // Voices whose model files are on the phone (display name to id).
+    private val installedVoices = Voices.installed(modelsDir)
+    val voices = installedVoices.map { it.label to it.id }
     val asrEngines = AsrEngine.entries.map { it.label to it.name }
     val avatars = listOf(
         "Lily" to "${BuildConfig.MODEL_BASE_URL}/Lily.zip",
@@ -91,8 +80,9 @@ class PocViewModel(app: Application) : AndroidViewModel(app) {
     val persona: StateFlow<String> = _persona.asStateFlow()
 
     private val _voice = MutableStateFlow(
-        prefs.getInt("voice", voices.first().second)
-            .let { saved -> if (voices.any { it.second == saved }) saved else voices.first().second },
+        (installedVoices.firstOrNull()?.id ?: 0).let { first ->
+            prefs.getInt("voice", first).takeIf { saved -> installedVoices.any { it.id == saved } } ?: first
+        },
     )
     val voice: StateFlow<Int> = _voice.asStateFlow()
 
@@ -134,17 +124,17 @@ class PocViewModel(app: Application) : AndroidViewModel(app) {
     }
     private val llm: TutorLlm = brain
 
-    // Kokoro neural voice when its model is on the phone, else platform TTS.
-    private val tts: TtsEngine =
-        if (KokoroTts.isModelPresent(app)) KokoroTts(app) else PlatformTts(app)
+    // Only the selected voice's model and its Hindi partner's are kept in
+    // memory. The lock covers loading and every turn's synthesis, so a
+    // model is never released while it is speaking.
+    private val engines = mutableMapOf<VoiceModel, SherpaTts>()
+    private val voiceLock = Mutex()
 
-    // Optional fast engine, selected via the "Piper" pseudo-voice.
-    private val piper: TtsEngine? =
-        if (PiperTts.isModelPresent(app)) PiperTts(app) else null
+    // Android's own voice, used only when no voice model is on the phone.
+    private val platformTts: TtsEngine? =
+        if (installedVoices.isEmpty()) PlatformTts(app) else null
 
-    /** The engine the current voice selection routes to. */
-    private fun activeTts(): TtsEngine =
-        if (_voice.value == piperVoice) piper ?: tts else tts
+    private fun selectedVoice(): Voice? = installedVoices.firstOrNull { it.id == _voice.value }
     private val audioCapture = AudioCapture()
     private val asr = VoiceRecognizer(app)
     private var conversationJob: Job? = null
@@ -179,7 +169,6 @@ class PocViewModel(app: Application) : AndroidViewModel(app) {
 
     init {
         brain.personaId = _persona.value
-        if (_voice.value >= 0) (tts as? KokoroTts)?.speakerId = _voice.value
 
         viewModelScope.launch {
             try {
@@ -197,16 +186,7 @@ class PocViewModel(app: Application) : AndroidViewModel(app) {
             }
         }
         viewModelScope.launch { connectBackend() }
-        viewModelScope.launch {
-            try {
-                tts.load()
-                piper?.load()
-                _ttsStatus.value =
-                    "Voice: ${tts.name}${if (piper != null) " + ${piper.name}" else ""}"
-            } catch (e: Exception) {
-                _ttsStatus.value = "Voice: ${e.message}"
-            }
-        }
+        viewModelScope.launch { loadVoice() }
         viewModelScope.launch { loadAsr(_asrEngine.value) }
     }
 
@@ -280,10 +260,42 @@ class PocViewModel(app: Application) : AndroidViewModel(app) {
         _llmStatus.value = backendReadyStatus()
     }
 
-    fun selectVoice(speakerId: Int) {
-        _voice.value = speakerId
-        prefs.edit().putInt("voice", speakerId).apply()
-        if (speakerId >= 0) (tts as? KokoroTts)?.speakerId = speakerId
+    fun selectVoice(voiceId: Int) {
+        if (voiceId == _voice.value) return
+        _voice.value = voiceId
+        prefs.edit().putInt("voice", voiceId).apply()
+        viewModelScope.launch { loadVoice() }
+    }
+
+    /**
+     * Loads the models the selected voice needs and releases the rest. A
+     * failure shows in the status line; the turn that needs the voice
+     * reports it again.
+     */
+    private suspend fun loadVoice() = voiceLock.withLock {
+        _ttsStatus.value = "Voice: loading…"
+        try {
+            val selected = selectedVoice()
+            if (selected == null) {
+                platformTts?.load()
+                _ttsStatus.value = "Voice: ${platformTts?.name}"
+                return@withLock
+            }
+            val needed = listOfNotNull(
+                selected.model,
+                Voices.hindiPartner(selected, installedVoices)?.model,
+            ).distinct()
+            (engines.keys - needed.toSet()).forEach { engines.remove(it)?.close() }
+            for (model in needed) {
+                if (model in engines) continue
+                engines[model] = SherpaTts(modelsDir, model).also { it.load() }
+            }
+            _ttsStatus.value = "Voice: ${needed.map { it.name }.distinct().joinToString(" + ")}"
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            _ttsStatus.value = "Voice: ${e.message}"
+        }
     }
 
     fun selectAsrEngine(engineName: String) {
@@ -451,14 +463,14 @@ class PocViewModel(app: Application) : AndroidViewModel(app) {
             }
         }
 
-        val engine = activeTts()
-        if (engine.canStream) {
-            // Streaming path. Kokoro delivers no audio until a whole text
-            // unit is synthesized and runs slower than real-time on this
-            // hardware, so: (1) synthesize clause-sized units, not whole
-            // sentences; (2) synthesize ahead into a queue while earlier
-            // audio plays; (3) push everything into ONE continuous Duix
-            // session per reply — no per-sentence play.end waits.
+        val selected = selectedVoice()
+        if (selected != null) voiceLock.withLock {
+            // Streaming path. Some voices (Kokoro) deliver no audio until a
+            // whole text unit is synthesized and run slower than real-time
+            // on this hardware, so: (1) synthesize clause-sized units, not
+            // whole sentences; (2) synthesize ahead into a queue while
+            // earlier audio plays; (3) push everything into ONE continuous
+            // Duix session per reply — no per-sentence play.end waits.
             val turnStart = android.os.SystemClock.elapsedRealtime()
             fun ms() = android.os.SystemClock.elapsedRealtime() - turnStart
             val pcmQueue = Channel<ShortArray>(capacity = 8)
@@ -467,13 +479,17 @@ class PocViewModel(app: Application) : AndroidViewModel(app) {
                     for (sentence in sentences) {
                         val speakable = stripUnspeakable(sentence)
                         if (speakable.isBlank()) continue
-                        routeVoiceFor(speakable) // Hindi sentences → Hindi voice
+                        // Hindi sentences go to a Hindi voice.
+                        val voice = Voices.voiceFor(speakable, selected, installedVoices)
+                        val engine = checkNotNull(engines[voice.model]) {
+                            "${voice.model.name} voice is not loaded"
+                        }
                         for (piece in SentenceChunker.clauses(speakable)) {
                             android.util.Log.i(
                                 "PipeTiming",
                                 "turn: synth start +${ms()}ms (\"${piece.take(40)}…\")",
                             )
-                            engine.synthesizeStream(piece).collect { pcmQueue.send(it) }
+                            engine.stream(piece, voice).collect { pcmQueue.send(it) }
                         }
                     }
                 } finally {
@@ -494,6 +510,7 @@ class PocViewModel(app: Application) : AndroidViewModel(app) {
             synthesizer.join()
         } else {
             // WAV path (platform TTS): synthesize one sentence ahead.
+            val engine = checkNotNull(platformTts)
             val wavs = Channel<File>(capacity = 1)
             val synthesizer = launch {
                 try {
@@ -523,17 +540,6 @@ class PocViewModel(app: Application) : AndroidViewModel(app) {
     private fun stripUnspeakable(text: String): String =
         text.replace(Regex("[\\p{So}\\p{Sk}\\p{Cs}\\p{Co}]+"), " ").trim()
 
-    private val devanagari = Regex("[ऀ-ॿ]")
-
-    /** Per-sentence voice: Devanagari → Hindi voice, else the user's pick. */
-    private fun routeVoiceFor(sentence: String) {
-        if (_voice.value == piperVoice) return // Piper: single English speaker
-        val kokoro = tts as? KokoroTts ?: return
-        kokoro.speakerId =
-            if (devanagari.containsMatchIn(sentence)) KokoroTts.HINDI_VOICE
-            else _voice.value
-    }
-
     private fun workDir(): File = getApplication<Application>().cacheDir
 
     private fun copyAssetWav(): File {
@@ -551,8 +557,8 @@ class PocViewModel(app: Application) : AndroidViewModel(app) {
         conversationJob?.cancel()
         _avatar.value.release()
         llm.close()
-        tts.close()
-        piper?.close()
+        engines.values.forEach { it.close() }
+        platformTts?.close()
         asr.close()
     }
 }

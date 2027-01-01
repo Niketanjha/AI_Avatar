@@ -13,7 +13,7 @@ import kotlinx.coroutines.withContext
 /**
  * POC stand-in for Kokoro: the platform TextToSpeech engine.
  * Synthesizes to a WAV file, then resamples to the 16kHz mono 16-bit
- * format Duix requires for lip-sync. Swap this class for KokoroTts later.
+ * format Duix requires for lip-sync. Fallback when no sherpa voice model is installed.
  */
 class PlatformTts(context: Context) : TtsEngine {
 
