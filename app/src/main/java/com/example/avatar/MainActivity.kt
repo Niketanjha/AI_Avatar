@@ -85,7 +85,6 @@ fun PocScreen(vm: PocViewModel, modifier: Modifier = Modifier) {
     val state by vm.state.collectAsStateWithLifecycle()
     val modelsReady by vm.modelsReady.collectAsStateWithLifecycle()
     val llmStatus by vm.llmStatus.collectAsStateWithLifecycle()
-    val llmReady by vm.llmReady.collectAsStateWithLifecycle()
     val asrStatus by vm.asrStatus.collectAsStateWithLifecycle()
     val ttsStatus by vm.ttsStatus.collectAsStateWithLifecycle()
     val asrReady by vm.asrReady.collectAsStateWithLifecycle()
@@ -93,7 +92,8 @@ fun PocScreen(vm: PocViewModel, modifier: Modifier = Modifier) {
     val transcript by vm.transcript.collectAsStateWithLifecycle()
     val reply by vm.reply.collectAsStateWithLifecycle()
     val avatar by vm.avatar.collectAsStateWithLifecycle()
-    val llmModel by vm.llmModel.collectAsStateWithLifecycle()
+    val personas by vm.personas.collectAsStateWithLifecycle()
+    val persona by vm.persona.collectAsStateWithLifecycle()
     val voice by vm.voice.collectAsStateWithLifecycle()
     val avatarUrl by vm.avatarUrl.collectAsStateWithLifecycle()
     val asrEngine by vm.asrEngine.collectAsStateWithLifecycle()
@@ -219,11 +219,11 @@ fun PocScreen(vm: PocViewModel, modifier: Modifier = Modifier) {
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     SettingDropdown(
-                        label = "Model",
-                        options = vm.llmModels,
-                        selected = llmModel,
+                        label = "Persona",
+                        options = personas,
+                        selected = persona,
                         enabled = settingsEnabled,
-                        onSelect = vm::selectLlmModel,
+                        onSelect = vm::selectPersona,
                         modifier = Modifier.weight(1f),
                     )
                     SettingDropdown(
@@ -275,7 +275,7 @@ fun PocScreen(vm: PocViewModel, modifier: Modifier = Modifier) {
                     onValueChange = { input = it },
                     modifier = Modifier.weight(1f),
                     placeholder = { Text("Say something…", color = ScrimTextFaint) },
-                    enabled = llmReady && state == PocState.Ready,
+                    enabled = state == PocState.Ready,
                     singleLine = true,
                     shape = RoundedCornerShape(24.dp),
                     colors = OutlinedTextFieldDefaults.colors(
@@ -293,7 +293,7 @@ fun PocScreen(vm: PocViewModel, modifier: Modifier = Modifier) {
                         vm.sendText(input)
                         input = ""
                     },
-                    enabled = llmReady && state == PocState.Ready && input.isNotBlank(),
+                    enabled = state == PocState.Ready && input.isNotBlank(),
                 ) {
                     Text("Send")
                 }
@@ -316,7 +316,7 @@ fun PocScreen(vm: PocViewModel, modifier: Modifier = Modifier) {
                             micPermission.launch(Manifest.permission.RECORD_AUDIO)
                         }
                     },
-                    enabled = conversationOn || (llmReady && asrReady && state == PocState.Ready),
+                    enabled = conversationOn || (asrReady && state == PocState.Ready),
                     modifier = Modifier.weight(1f),
                 ) {
                     Text(if (conversationOn) "Stop talking" else "Start talking")

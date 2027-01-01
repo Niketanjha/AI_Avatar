@@ -8,9 +8,12 @@ import com.example.avatar.asr.AsrEngine
 import com.example.avatar.asr.VoiceRecognizer
 import com.example.avatar.audio.AudioCapture
 import com.example.avatar.avatar.DuixAvatar
-import com.example.avatar.llm.CloudLlm
+import com.example.avatar.llm.BrainAuth
+import com.example.avatar.llm.BrainLlm
+import com.example.avatar.llm.LlmEvent
+import com.example.avatar.llm.LlmException
+import com.example.avatar.llm.PrefsAuthStore
 import com.example.avatar.llm.TutorLlm
-import com.example.avatar.llm.TutorPrompt
 import com.example.avatar.setup.ModelSetup
 import com.example.avatar.text.SentenceChunker
 import com.example.avatar.tts.KokoroTts
@@ -31,6 +34,8 @@ import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import org.json.JSONArray
+import org.json.JSONObject
 
 sealed interface PocState {
     data class SettingUp(val label: String, val percent: Int) : PocState
@@ -48,11 +53,6 @@ class PocViewModel(app: Application) : AndroidViewModel(app) {
 
     private val prefs = app.getSharedPreferences("settings", Context.MODE_PRIVATE)
 
-    val llmModels = listOf(
-        "Haiku 4.5 — fast, cheap" to "claude-haiku-4-5",
-        "Sonnet 5 — smarter" to "claude-sonnet-5",
-        "Opus 4.8 — smartest" to "claude-opus-4-8",
-    )
     /** Sentinel voice id: routes synthesis to the Piper engine. */
     private val piperVoice = -1
 
@@ -79,9 +79,16 @@ class PocViewModel(app: Application) : AndroidViewModel(app) {
         "Bendi" to "${BuildConfig.MODEL_BASE_URL}/bendi3_20240518.zip",
     )
 
-    private val _llmModel =
-        MutableStateFlow(prefs.getString("llmModel", llmModels.first().second)!!)
-    val llmModel: StateFlow<String> = _llmModel.asStateFlow()
+    /**
+     * Personas the backend offers (display name to id). Starts from the list
+     * seen last time, so the dropdown works before the backend has answered.
+     */
+    private val _personas = MutableStateFlow(cachedPersonas())
+    val personas: StateFlow<List<Pair<String, String>>> = _personas.asStateFlow()
+
+    private val _persona =
+        MutableStateFlow(prefs.getString("persona", BrainLlm.DEFAULT_PERSONA)!!)
+    val persona: StateFlow<String> = _persona.asStateFlow()
 
     private val _voice = MutableStateFlow(
         prefs.getInt("voice", voices.first().second)
@@ -111,7 +118,21 @@ class PocViewModel(app: Application) : AndroidViewModel(app) {
     private val _avatar = MutableStateFlow(DuixAvatar(app, _avatarUrl.value))
     val avatar: StateFlow<DuixAvatar> = _avatar.asStateFlow()
 
-    private val llm: TutorLlm = CloudLlm(BuildConfig.ANTHROPIC_API_KEY)
+    // Replies come from the backend; the app holds no model API key.
+    private val brain = BrainLlm.httpClient().let { http ->
+        BrainLlm(
+            baseUrl = BuildConfig.BRAIN_BASE_URL,
+            auth = BrainAuth(
+                BuildConfig.BRAIN_BASE_URL,
+                http,
+                PrefsAuthStore(app),
+                BuildConfig.VERSION_NAME,
+            ),
+            client = http,
+            appVersion = BuildConfig.VERSION_NAME,
+        )
+    }
+    private val llm: TutorLlm = brain
 
     // Kokoro neural voice when its model is on the phone, else platform TTS.
     private val tts: TtsEngine =
@@ -126,18 +147,15 @@ class PocViewModel(app: Application) : AndroidViewModel(app) {
         if (_voice.value == piperVoice) piper ?: tts else tts
     private val audioCapture = AudioCapture()
     private val asr = VoiceRecognizer(app)
-    private val chunker = SentenceChunker()
     private var conversationJob: Job? = null
 
     /** True once avatar model files exist locally; gates rendering the avatar view. */
     private val _modelsReady = MutableStateFlow(ModelSetup.isReady(app, _avatarUrl.value))
     val modelsReady: StateFlow<Boolean> = _modelsReady.asStateFlow()
 
-    /** "" until loaded; user-facing hint when the LLM file is missing. */
-    private val _llmStatus = MutableStateFlow("LLM: loading…")
+    /** Backend connection state, or the reason the last attempt failed. */
+    private val _llmStatus = MutableStateFlow("Backend: connecting…")
     val llmStatus: StateFlow<String> = _llmStatus.asStateFlow()
-    private val _llmReady = MutableStateFlow(false)
-    val llmReady: StateFlow<Boolean> = _llmReady.asStateFlow()
 
     /** Streaming tutor reply shown as caption. */
     private val _reply = MutableStateFlow("")
@@ -159,10 +177,8 @@ class PocViewModel(app: Application) : AndroidViewModel(app) {
     private val _conversationOn = MutableStateFlow(false)
     val conversationOn: StateFlow<Boolean> = _conversationOn.asStateFlow()
 
-    private val history = mutableListOf<TutorPrompt.Turn>()
-
     init {
-        (llm as? CloudLlm)?.model = _llmModel.value
+        brain.personaId = _persona.value
         if (_voice.value >= 0) (tts as? KokoroTts)?.speakerId = _voice.value
 
         viewModelScope.launch {
@@ -180,19 +196,7 @@ class PocViewModel(app: Application) : AndroidViewModel(app) {
                 _state.value = PocState.Error(e.message ?: "Setup failed")
             }
         }
-        viewModelScope.launch {
-            if (BuildConfig.ANTHROPIC_API_KEY.isBlank()) {
-                _llmStatus.value = "LLM: add anthropicApiKey to local.properties and rebuild"
-                return@launch
-            }
-            try {
-                llm.load()
-                _llmStatus.value = "LLM: ${llm.name} ready"
-                _llmReady.value = true
-            } catch (e: Exception) {
-                _llmStatus.value = "LLM: ${e.message}"
-            }
-        }
+        viewModelScope.launch { connectBackend() }
         viewModelScope.launch {
             try {
                 tts.load()
@@ -205,6 +209,49 @@ class PocViewModel(app: Application) : AndroidViewModel(app) {
         }
         viewModelScope.launch { loadAsr(_asrEngine.value) }
     }
+
+    /**
+     * Signs in, opens the connection and refreshes the persona list. The
+     * backend may be started after the app, so a failure here is only
+     * reported: every later attempt (and every turn) tries again.
+     */
+    private suspend fun connectBackend() {
+        try {
+            llm.load()
+            val offered = brain.personas().map { it.displayName to it.id }
+            if (offered.isNotEmpty()) {
+                _personas.value = offered
+                prefs.edit().putString("personas", encodePersonas(offered)).apply()
+                if (offered.none { it.second == _persona.value }) {
+                    selectPersona(
+                        offered.firstOrNull { it.second == BrainLlm.DEFAULT_PERSONA }?.second
+                            ?: offered.first().second,
+                    )
+                }
+            }
+            _llmStatus.value = backendReadyStatus()
+        } catch (e: LlmException) {
+            _llmStatus.value = "Backend: ${e.message}"
+        }
+    }
+
+    private fun backendReadyStatus(): String {
+        val name = _personas.value.firstOrNull { it.second == _persona.value }?.first
+        return "Backend: ${name ?: _persona.value}"
+    }
+
+    private fun cachedPersonas(): List<Pair<String, String>> =
+        runCatching {
+            val saved = JSONArray(prefs.getString("personas", "[]"))
+            List(saved.length()) { i ->
+                saved.getJSONObject(i).let { it.getString("name") to it.getString("id") }
+            }
+        }.getOrDefault(emptyList())
+            .ifEmpty { listOf("Companion" to BrainLlm.DEFAULT_PERSONA) }
+
+    private fun encodePersonas(personas: List<Pair<String, String>>): String =
+        JSONArray(personas.map { (name, id) -> JSONObject().put("name", name).put("id", id) })
+            .toString()
 
     private suspend fun loadAsr(engine: AsrEngine) {
         if (!VoiceRecognizer.isModelPresent(getApplication(), engine)) {
@@ -225,10 +272,12 @@ class PocViewModel(app: Application) : AndroidViewModel(app) {
 
     // ---- Settings selection ----
 
-    fun selectLlmModel(modelId: String) {
-        _llmModel.value = modelId
-        prefs.edit().putString("llmModel", modelId).apply()
-        (llm as? CloudLlm)?.model = modelId
+    /** Switching persona starts a new conversation with the backend. */
+    fun selectPersona(personaId: String) {
+        _persona.value = personaId
+        prefs.edit().putString("persona", personaId).apply()
+        brain.personaId = personaId
+        _llmStatus.value = backendReadyStatus()
     }
 
     fun selectVoice(speakerId: Int) {
@@ -276,15 +325,26 @@ class PocViewModel(app: Application) : AndroidViewModel(app) {
      * Caller must hold RECORD_AUDIO permission.
      */
     fun startConversation() {
-        if (_conversationOn.value || !_llmReady.value || !_asrReady.value) return
+        if (_conversationOn.value || !_asrReady.value) return
         if (_state.value != PocState.Ready) return
         _conversationOn.value = true
         conversationJob = viewModelScope.launch {
+            // While the user is still speaking: sign in and open the
+            // connection, so the first turn does not wait on either.
+            launch { connectBackend() }
             try {
                 while (isActive) {
                     _state.value = PocState.Listening
                     _transcript.value = ""
                     _mood.value = null
+                    launch {
+                        // Renew a token that is about to expire now, not
+                        // inside the turn. A failure is reported by the turn.
+                        try {
+                            brain.keepSignedIn()
+                        } catch (_: LlmException) {
+                        }
+                    }
                     val heard = asr.listenOnce(audioCapture.frames())
                     if (heard.text.isBlank()) continue
                     _transcript.value = heard.text
@@ -294,6 +354,11 @@ class PocViewModel(app: Application) : AndroidViewModel(app) {
                 }
             } catch (e: CancellationException) {
                 throw e // normal stop — never report cancellation as an error
+            } catch (e: LlmException) {
+                // The backend can come back: stop talking, stay usable.
+                _llmStatus.value = "Backend: ${e.message}"
+                _conversationOn.value = false
+                _state.value = PocState.Ready
             } catch (e: Exception) {
                 _state.value = PocState.Error(e.message ?: "Conversation failed")
                 _conversationOn.value = false
@@ -328,13 +393,16 @@ class PocViewModel(app: Application) : AndroidViewModel(app) {
     /** Phases 2+3: typed text → LLM reply → TTS → avatar speaks it. */
     fun sendText(userText: String) {
         val text = userText.trim()
-        if (text.isEmpty() || !_llmReady.value || _state.value != PocState.Ready) return
+        if (text.isEmpty() || _state.value != PocState.Ready) return
         viewModelScope.launch {
             try {
                 runTurn(text)
                 _state.value = PocState.Ready
             } catch (e: CancellationException) {
                 throw e
+            } catch (e: LlmException) {
+                _llmStatus.value = "Backend: ${e.message}"
+                _state.value = PocState.Ready
             } catch (e: Exception) {
                 _state.value = PocState.Error(e.message ?: "Turn failed")
             }
@@ -344,7 +412,9 @@ class PocViewModel(app: Application) : AndroidViewModel(app) {
     /**
      * One turn, sentence-pipelined: the avatar starts speaking sentence 1
      * while the LLM is still generating sentence 2 and TTS pre-synthesizes
-     * the next sentence during playback.
+     * the next sentence during playback. Only sentences the backend has
+     * cleared are spoken. If the backend fails part-way, what was cleared
+     * is still spoken before the failure is thrown.
      */
     private suspend fun runTurn(text: String, mood: String? = null) = coroutineScope {
         _state.value = PocState.Thinking
@@ -352,12 +422,30 @@ class PocViewModel(app: Application) : AndroidViewModel(app) {
         if (mood != null) _avatar.value.gesture() // best-effort emotional motion
 
         val sentences = Channel<String>(Channel.BUFFERED)
+        var failure: LlmException? = null
         val producer = launch {
+            // Caption: a live preview of the text as it is generated, giving
+            // way to the cleared sentences once a reply has had text withheld
+            // and when the reply is complete.
+            var preview: String? = ""
+            val cleared = StringBuilder()
             try {
-                chunker.chunk(
-                    llm.generate(text, history, mood)
-                        .onEach { delta -> _reply.value += delta },
-                ).collect { sentences.send(it) }
+                llm.generate(text, mood).collect { event ->
+                    when (event) {
+                        is LlmEvent.Delta -> preview = preview?.plus(event.text)
+                        is LlmEvent.Sentence -> {
+                            if (cleared.isNotEmpty()) cleared.append(' ')
+                            cleared.append(event.text)
+                            sentences.send(event.text)
+                        }
+                        LlmEvent.Retract -> preview = null
+                    }
+                    _reply.value =
+                        preview?.takeIf { it.length > cleared.length } ?: cleared.toString()
+                }
+                _reply.value = cleared.toString()
+            } catch (e: LlmException) {
+                failure = e
             } finally {
                 sentences.close()
             }
@@ -427,7 +515,8 @@ class PocViewModel(app: Application) : AndroidViewModel(app) {
         }
         producer.join()
 
-        history += TutorPrompt.Turn(text, _reply.value.trim())
+        failure?.let { throw it }
+        _llmStatus.value = backendReadyStatus()
     }
 
     /** Drop emojis/symbols the TTS would read aloud awkwardly. */

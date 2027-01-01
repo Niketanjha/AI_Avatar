@@ -2,18 +2,18 @@
 
 **Android voice companion with a lip-synced talking avatar — speak to her and she talks back.**
 
-On-device speech recognition + Claude AI + on-device neural voice, streamed in real time into a lip-synced digital human. Everything except the LLM runs locally on the phone.
+On-device speech recognition + Claude AI + on-device neural voice, streamed in real time into a lip-synced digital human. Everything except the LLM runs locally on the phone; the LLM is reached through this repo's own backend, so the app carries no API key.
 
 | Piece | Tech | Where it runs |
 |---|---|---|
 | 👂 Speech recognition | [Moonshine](https://github.com/usefulsensors/moonshine) base + [Silero VAD](https://github.com/snakers4/silero-vad) via [sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx) | On-device |
-| 🧠 Brain | [Claude](https://www.anthropic.com/) (Haiku 4.5 / Sonnet 5 / Opus 4.8, streaming) | Cloud |
+| 🧠 Brain | `backend/` (FastAPI + LangGraph) → [Claude](https://www.anthropic.com/), streaming; personas, safety checks, memory | Your PC / server |
 | 🗣️ Voice | [Kokoro](https://huggingface.co/hexgrad/Kokoro-82M) neural TTS via sherpa-onnx (11 voices) | On-device |
 | 🧑 Avatar | [Duix Mobile SDK](https://github.com/duixcom/Duix-Mobile) — lip-synced digital human | On-device |
 
-**Latency design:** Claude streams tokens → replies are chunked into sentences → Kokoro synthesizes each sentence in streaming chunks → audio is pushed live into the avatar's lip-sync. The avatar starts talking ~4 seconds after you stop, while the model is still writing.
+**Latency design:** the backend starts the reply model while its safety check is still running and streams the reply sentence by sentence → Kokoro synthesizes each sentence in streaming chunks → audio is pushed live into the avatar's lip-sync, while the model is still writing.
 
-In-app dropdowns switch the **Claude model**, **voice**, and **avatar** at runtime (persisted).
+In-app dropdowns switch the **persona** (Companion / English Tutor / Counsellor), **voice**, and **avatar** at runtime (persisted).
 
 ---
 
@@ -23,22 +23,27 @@ In-app dropdowns switch the **Claude model**, **voice**, and **avatar** at runti
 - Android Studio / SDK with **NDK 25.x** and **CMake 3.18.1** (for the `duix-sdk` native build)
 - JDK 21, adb
 - Python 3 (for the one-time local model server)
-- An [Anthropic API key](https://platform.claude.com/) (~$0.001 per spoken turn on Haiku)
+- Docker and [uv](https://docs.astral.sh/uv/) to run the backend, and an [Anthropic API key](https://platform.claude.com/) **for the backend only** (it goes in `backend/.env`, never in the app)
 
 ## Setup
 
-### 1. Clone & configure the API key
+### 1. Clone & start the backend
 
 ```bash
 git clone git@github.com:Niketanjha/AI_Avatar.git
 cd AI_Avatar
+
+cd backend
+cp .env.example .env    # then set ANTHROPIC_API_KEY and JWT_SECRET
+make up                 # api + postgres + redis on PC port 8000, runs migrations
+curl http://localhost:8000/readyz
+cd ..
 ```
 
-Create/edit `local.properties` (gitignored — never commit it) and add:
+Create/edit `local.properties` (gitignored — never commit it) with the SDK path only. The app needs no API key:
 
 ```properties
 sdk.dir=/path/to/Android/Sdk
-anthropicApiKey=sk-ant-your-key-here
 ```
 
 ### 2. Download the models (one-time, ~1.1GB total)
@@ -86,30 +91,41 @@ adb push device-models/kokoro-en-v0_19/. /storage/emulated/0/Android/data/com.ex
 **Avatars via the local model server** (the app downloads them itself on first launch):
 
 ```bash
-# Terminal 1 — serve the avatar zips
-cd device-models/duix && python3 -m http.server 8000 --bind 127.0.0.1
+# Terminal 1 — serve the avatar zips on PC port 8001 (the backend owns 8000)
+cd device-models/duix && python3 -m http.server 8001 --bind 127.0.0.1
 
-# Terminal 2 — tunnel the phone's localhost:8000 to your PC over USB
-adb reverse tcp:8000 tcp:8000
+# Terminal 2 — tunnel the phone's localhost:8000 to that server over USB
+adb reverse tcp:8000 tcp:8001
 ```
 
-The server URL is `BuildConfig.MODEL_BASE_URL` (default `http://127.0.0.1:8000`) — for production, host the zips on a CDN and build with `-PmodelBaseUrl=https://your-cdn/...`.
+The server URL is `BuildConfig.MODEL_BASE_URL` (default `http://127.0.0.1:8000`, as seen from the phone) — for production, host the zips on a CDN and build with `-PmodelBaseUrl=https://your-cdn/...`.
 
-### 5. Run
+### 5. Connect the phone to the backend
+
+```bash
+# The phone's localhost:8080 → the backend on your PC's port 8000 (USB)
+adb reverse tcp:8080 tcp:8000
+```
+
+`adb reverse` rules are dropped when the cable is unplugged or adb restarts — run both again then. The backend URL is `BuildConfig.BRAIN_BASE_URL` (default `http://127.0.0.1:8080`). Over Wi-Fi or with a hosted backend, build with `-PbrainBaseUrl=http://<host>:<port>` instead.
+
+### 6. Run
 
 Open the app **and keep it on screen** during first-run setup (some OEM Android skins, e.g. ColorOS, freeze backgrounded apps mid-download). It fetches and unpacks the avatar (~seconds over USB), loads the models, then shows:
 
 ```
-LLM: Claude ready · ASR: ready · Voice: Kokoro
+Backend: Companion · ASR: Moonshine · Voice: Kokoro
 ```
 
-Tap **Start talking**, grant the mic permission, and have a conversation. All models install **once** — later launches load from local storage; only Claude needs network.
+If the first part reads `Backend: not reachable at http://127.0.0.1:8080 — is it running?`, start the backend and re-run the `adb reverse` line from step 5; the app tries again on the next turn.
+
+Tap **Start talking**, grant the mic permission, and have a conversation. All models install **once** — later launches load from local storage; only the backend needs network.
 
 ## Usage
 
 - **Start talking** — hands-free voice loop (VAD detects when you finish speaking)
 - **Text field** — typed conversation
-- **Dropdowns** — switch Claude model / Kokoro voice / avatar (enabled when idle; persisted)
+- **Dropdowns** — switch persona / Kokoro voice / avatar (enabled when idle; persisted). Switching persona starts a new conversation.
 - **Test speak** — plays a canned clip to verify avatar lip-sync
 
 ## Project structure
@@ -118,34 +134,31 @@ Tap **Start talking**, grant the mic permission, and have a conversation. All mo
 app/src/main/java/com/example/avatar/
 ├── PocViewModel.kt        # pipeline state machine + settings (the core)
 ├── MainActivity.kt        # Compose UI
-├── llm/                   # TutorLlm interface, CloudLlm (Claude), persona prompt
+├── llm/                   # TutorLlm interface, BrainLlm (backend chat stream), BrainAuth (device sign-in)
 ├── tts/                   # TtsEngine interface, KokoroTts (streaming), PlatformTts, WavUtil
 ├── asr/                   # VoiceRecognizer (Moonshine + Silero VAD)
 ├── avatar/                # DuixAvatar (all Duix SDK usage isolated here)
 ├── audio/                 # AudioCapture (16kHz mic + echo cancellation)
 ├── setup/                 # first-run avatar download
-└── text/                  # SentenceChunker (LLM stream → sentences)
+└── text/                  # SentenceChunker (sentence → clause-sized TTS units)
 duix-sdk/                  # Duix Mobile SDK source module (patched for AGP 9)
-backend/                   # AvatarLLM Brain — FastAPI server (separate Python project, see below)
+backend/                   # AvatarLLM Brain — FastAPI server the app talks to (separate Python project, see below)
 ```
 
 ## Backend (`backend/`)
 
-`backend/` holds **AvatarLLM Brain**, a FastAPI + LangGraph service that will replace the app's direct Claude calls (personas, guardrails, memory, streamed replies, no API key on the device). It is a separate Python project with its own docs — start with `backend/project-overview.md`.
+`backend/` holds **AvatarLLM Brain**, the FastAPI + LangGraph service every reply comes from: personas, guardrails (crisis and injection checks), conversation memory, an audit log, and the only copy of the Anthropic API key. It is a separate Python project with its own docs — start with `backend/project-overview.md`.
 
-**The app is not wired to it yet** — it still calls Claude directly, so you don't need the backend to run the app.
+The app registers itself with the backend on first use (an anonymous device identity, kept in app-private storage and excluded from backups) and then sends each transcript to `POST /v1/chat`, reading the reply as a stream of sentences.
 
-To run it (needs Docker and [uv](https://docs.astral.sh/uv/)):
+Setup step 1 starts it. Useful while developing:
 
 ```bash
 cd backend
-cp .env.example .env    # then set ANTHROPIC_API_KEY and JWT_SECRET
-make up                 # api + postgres + redis, runs migrations
-curl http://localhost:8000/readyz
-make check              # lint + types + unit tests
+make check                                   # lint + types + unit tests
+uv run pytest -m integration                 # needs the compose stack
+uv run python -m tests.perf.latency_compare --help   # speed + quality comparison of settings (spends API money)
 ```
-
-The backend API and the avatar model server in step 4 above both use port **8000**. Don't run them at the same time, or serve the models on another port and build with `-PmodelBaseUrl=http://127.0.0.1:8001`.
 
 ## Gotchas (hard-won)
 
@@ -153,7 +166,8 @@ The backend API and the avatar model server in step 4 above both use port **8000
 - **Use the `static-link-onnxruntime` sherpa AAR** (in `app/libs/`) — the regular one collides with duix-sdk's own `libonnxruntime.so`.
 - **Use `127.0.0.1`, not `localhost`**, in the model server URL — Android's resolver intermittently fails the literal name.
 - **Duix audio contract:** 16kHz mono PCM16, each pushed segment ≥ ~1s or lip-sync won't trigger.
-- The baked-in API key (`BuildConfig`) is fine for personal use only — move it behind your own server before distributing.
+- **The phone reaches the PC only through `adb reverse`** in the USB setup: "Backend: not reachable" after re-plugging the cable almost always means the two `adb reverse` rules are gone.
+- The app talks to the backend over plain HTTP in this setup (localhost through USB). Use HTTPS before hosting the backend anywhere else.
 
 ## Roadmap
 
