@@ -71,6 +71,7 @@ class MainActivity : ComponentActivity() {
                 }
             }
         }
+        DebugHooks.onCreate(this, vm) // empty in release builds
     }
 }
 
