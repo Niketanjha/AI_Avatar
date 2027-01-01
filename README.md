@@ -64,10 +64,14 @@ cd ..
 curl -LO --retry 30 --retry-all-errors https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-moonshine-base-en-int8.tar.bz2
 tar xjf sherpa-onnx-moonshine-base-en-int8.tar.bz2 && mv sherpa-onnx-moonshine-base-en-int8 moonshine-base
 
-# Kokoro TTS (extract, keep the folder)
-curl -LO --retry 30 --retry-all-errors https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/kokoro-en-v0_19.tar.bz2
-tar xjf kokoro-en-v0_19.tar.bz2
+# Kokoro TTS, multi-language int8 (extract, rename the folder)
+curl -LO --retry 30 --retry-all-errors https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/kokoro-int8-multi-lang-v1_0.tar.bz2
+tar xjf kokoro-int8-multi-lang-v1_0.tar.bz2 && mv kokoro-int8-multi-lang-v1_0 kokoro-multi
 ```
+
+Other voices are optional. Each one appears in the Voice dropdown once its
+folder is on the phone (`app/src/main/java/com/example/avatar/tts/Voices.kt`
+lists the folder names and the files each needs).
 
 Verify the zips/tarballs fully downloaded (`unzip -t <file>` / `tar tjf <file>`) — GitHub release downloads sometimes truncate; the app caches whatever it receives.
 
@@ -85,7 +89,7 @@ Launch the app once (this creates its storage folders), then close it.
 
 ```bash
 adb push device-models/moonshine-base/. /storage/emulated/0/Android/data/com.example.avatar/files/models/moonshine-base/
-adb push device-models/kokoro-en-v0_19/. /storage/emulated/0/Android/data/com.example.avatar/files/models/kokoro/
+adb push device-models/kokoro-multi/. /storage/emulated/0/Android/data/com.example.avatar/files/models/kokoro-multi/
 ```
 
 **Avatars via the local model server** (the app downloads them itself on first launch):
@@ -135,7 +139,7 @@ app/src/main/java/com/example/avatar/
 ├── PocViewModel.kt        # pipeline state machine + settings (the core)
 ├── MainActivity.kt        # Compose UI
 ├── llm/                   # TutorLlm interface, BrainLlm (backend chat stream), BrainAuth (device sign-in)
-├── tts/                   # TtsEngine interface, KokoroTts (streaming), PlatformTts, WavUtil
+├── tts/                   # Voices (the voice list), SherpaTts (streaming engine), PlatformTts, WavUtil
 ├── asr/                   # VoiceRecognizer (Moonshine + Silero VAD)
 ├── avatar/                # DuixAvatar (all Duix SDK usage isolated here)
 ├── audio/                 # AudioCapture (16kHz mic + echo cancellation)
