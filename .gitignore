@@ -18,3 +18,9 @@ local.properties
 /device-models/
 # All module build outputs
 build/
+
+# AI-assistant instruction and context files (kept local, not published).
+# Note: backend/prompts/ is NOT one of these — the server loads it at runtime.
+CLAUDE.md
+/context/
+/backend/context/

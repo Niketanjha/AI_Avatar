@@ -126,7 +126,6 @@ app/src/main/java/com/example/avatar/
 ├── setup/                 # first-run avatar download
 └── text/                  # SentenceChunker (LLM stream → sentences)
 duix-sdk/                  # Duix Mobile SDK source module (patched for AGP 9)
-context/                   # architecture & progress docs
 backend/                   # AvatarLLM Brain — FastAPI server (separate Python project, see below)
 ```
 
