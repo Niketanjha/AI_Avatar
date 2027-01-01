@@ -40,7 +40,13 @@ class PersonaRegistry:
         self._system_prompts: dict[str, str] = {}
         self.loaded = False
 
-    async def load(self, session: AsyncSession) -> None:
+    async def load(
+        self, session: AsyncSession, model_overrides: dict[str, str] | None = None
+    ) -> None:
+        """`model_overrides` (persona id → model id, from settings) replaces a
+        persona's reply model without touching its row — for trying a model;
+        the permanent choice belongs in personas.model_id."""
+        overrides = model_overrides or {}
         result = await session.execute(select(Persona))
         personas: dict[str, PersonaConfig] = {}
         for row in result.scalars():
@@ -53,7 +59,7 @@ class PersonaRegistry:
                 id=row.id,
                 display_name=row.display_name,
                 routing_description=row.routing_description,
-                model_id=row.model_id,
+                model_id=overrides.get(row.id, row.model_id),
                 max_tokens=row.max_tokens,
                 effort=row.effort,
                 prompt_version=row.prompt_version,
@@ -65,6 +71,9 @@ class PersonaRegistry:
         self._personas = personas
         self.loaded = True
         log.info("registry_loaded", personas=sorted(personas), enabled=sorted(self.enabled_ids()))
+        applied = {pid: model for pid, model in overrides.items() if pid in personas}
+        if applied:
+            log.warning("persona_model_overrides_active", overrides=applied)
 
     def get(self, persona_id: str) -> PersonaConfig | None:
         persona = self._personas.get(persona_id)

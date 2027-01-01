@@ -2,6 +2,7 @@
 writer and consumed by the chat service. Plain dicts on the wire; these
 constructors keep the shapes in one place."""
 
+import time
 from typing import Any
 
 from app.llm.types import TokenUsage
@@ -43,3 +44,10 @@ def usage_event(model: str, usage: TokenUsage, purpose: str) -> dict[str, Any]:
 
 def final_event(outcome: str, stop_reason: str, model: str | None = None) -> dict[str, Any]:
     return {"type": "final", "outcome": outcome, "stop_reason": stop_reason, "model": model}
+
+
+def stage_event(name: str, at: float | None = None) -> dict[str, Any]:
+    """Timing marker for the per-turn latency breakdown. `at` is a
+    time.monotonic() reading — pass one when the moment being marked is
+    earlier than now (a speculatively started model), else now is used."""
+    return {"type": "stage", "name": name, "at": time.monotonic() if at is None else at}

@@ -1,12 +1,18 @@
 """Supervisor graph (architecture.md §3):
 
-    input_rules ─┬─ llm_input_check ─┬─ gate ─→ crisis_escalation → END
-                 └─ router ──────────┘   ├────→ blocked            → END
-                                         └────→ <persona nodes>    → END
+    input_rules ─┬─ llm_input_check ──┬─ gate ─→ crisis_escalation → END
+                 ├─ router ───────────┤   ├────→ blocked            → END
+                 └─ persona_prefetch ─┘   └────→ <persona nodes>    → END
 
-The two middle nodes run as parallel branches (crisis check does not add its
+The middle nodes run as parallel branches (crisis check does not add its
 latency on top of routing). The gate merges verdicts and decides the path.
 Output guardrails run inline inside the persona nodes (see persona_factory).
+
+`persona_prefetch` (only when SPECULATIVE_PERSONA_START is on) opens the
+persona model's stream while the crisis check is still running, so the two
+waits overlap instead of adding up. It only *starts* the stream: what the model
+produces stays inside a SpeculativeReply until the gate passes and the persona
+node reads it; on crisis/blocked it is cancelled and dropped unread.
 """
 
 from collections.abc import Hashable
@@ -14,6 +20,7 @@ from typing import Any
 
 from langgraph.config import get_stream_writer
 from langgraph.graph import END, START, StateGraph
+from langgraph.runtime import Runtime
 
 from app.core.settings import Settings
 from app.graph.events import (
@@ -21,11 +28,13 @@ from app.graph.events import (
     guardrail_event,
     routing_event,
     sentence_event,
+    stage_event,
     usage_event,
 )
-from app.graph.persona_factory import make_persona_node
+from app.graph.persona_factory import build_chat_request, make_persona_node
 from app.graph.router import make_router_node
-from app.graph.state import TurnState
+from app.graph.speculative import SpeculativeReply
+from app.graph.state import TurnRuntime, TurnState
 from app.guardrails.engine import GuardrailEngine
 from app.guardrails.verdict import Action
 from app.llm.anthropic_adapter import AnthropicAdapter
@@ -77,6 +86,32 @@ def _make_llm_check_node(engine: GuardrailEngine, utility_model: str) -> Any:
     return llm_input_check
 
 
+def _make_prefetch_node(registry: PersonaRegistry, adapter: AnthropicAdapter) -> Any:
+    async def persona_prefetch(state: TurnState, runtime: Runtime[TurnRuntime]) -> dict[str, Any]:
+        turn = runtime.context
+        requested = state.get("requested_persona_id")
+        persona = registry.get(requested) if requested else None
+        if turn is None or persona is None:
+            # Persona not known yet (first turn, auto-routed): the router has
+            # to answer first, so there is nothing to start early.
+            return {}
+        if state.get("rule_verdicts", {}).get("action") == Action.BLOCK.value:
+            # The rule checks already rejected this message; the gate will
+            # block it, so the model must not see it at all.
+            return {}
+        request = build_chat_request(
+            persona, state, persona.model_id, primary=True, mood=turn.mood
+        )
+        # Returns at once — the stream is pumped by a background task, so this
+        # branch never holds up the gate.
+        turn.speculative = SpeculativeReply(
+            persona.id, persona.model_id, adapter.stream_chat(request)
+        )
+        return {}
+
+    return persona_prefetch
+
+
 def _gate_node(state: TurnState) -> dict[str, Any]:
     writer = get_stream_writer()
     llm_action = state.get("llm_verdict", {}).get("action")
@@ -84,6 +119,7 @@ def _gate_node(state: TurnState) -> dict[str, Any]:
     routing = state.get("routing", {})
     persona_id = str(routing.get("persona_id", ""))
 
+    writer(stage_event("gate"))
     if llm_action == Action.CRISIS.value:
         decision = "crisis"
     elif Action.BLOCK.value in (llm_action, rule_action):
@@ -94,7 +130,14 @@ def _gate_node(state: TurnState) -> dict[str, Any]:
     return {"gate_decision": decision, "persona_id": persona_id}
 
 
-async def _crisis_node(state: TurnState) -> dict[str, Any]:
+async def _discard_speculative(runtime: Runtime[TurnRuntime]) -> None:
+    turn = runtime.context
+    if turn is not None and turn.speculative is not None:
+        await turn.speculative.cancel()
+
+
+async def _crisis_node(state: TurnState, runtime: Runtime[TurnRuntime]) -> dict[str, Any]:
+    await _discard_speculative(runtime)
     writer = get_stream_writer()
     for sentence in CRISIS_REPLY_SENTENCES:
         writer(sentence_event(sentence))
@@ -105,7 +148,8 @@ async def _crisis_node(state: TurnState) -> dict[str, Any]:
     }
 
 
-async def _blocked_node(state: TurnState) -> dict[str, Any]:
+async def _blocked_node(state: TurnState, runtime: Runtime[TurnRuntime]) -> dict[str, Any]:
+    await _discard_speculative(runtime)
     writer = get_stream_writer()
     writer(sentence_event(BLOCKED_REPLY))
     writer(final_event("blocked", "end_turn"))
@@ -122,7 +166,7 @@ def build_graph(
     settings: Settings,
     checkpointer: Any,
 ) -> Any:
-    graph: StateGraph[TurnState] = StateGraph(TurnState)
+    graph: StateGraph[TurnState, TurnRuntime] = StateGraph(TurnState, context_schema=TurnRuntime)
 
     graph.add_node("input_rules", _make_input_rules_node(engine))
     graph.add_node("llm_input_check", _make_llm_check_node(engine, settings.utility_model))
@@ -135,7 +179,13 @@ def build_graph(
     for persona in registry.enabled():
         graph.add_node(
             persona.id,
-            make_persona_node(persona, engine, adapter, settings.fallback_chain),
+            make_persona_node(
+                persona,
+                engine,
+                adapter,
+                settings.fallback_chain,
+                strict_first_chunk_sentences=settings.strict_first_chunk_sentences,
+            ),
         )
 
     graph.add_edge(START, "input_rules")
@@ -144,6 +194,10 @@ def build_graph(
     graph.add_edge("input_rules", "router")
     graph.add_edge("llm_input_check", "gate")
     graph.add_edge("router", "gate")
+    if settings.speculative_persona_start:
+        graph.add_node("persona_prefetch", _make_prefetch_node(registry, adapter))
+        graph.add_edge("input_rules", "persona_prefetch")
+        graph.add_edge("persona_prefetch", "gate")
 
     routes: dict[Hashable, str] = {"crisis": "crisis_escalation", "blocked": "blocked"}
     routes.update({pid: pid for pid in persona_ids})

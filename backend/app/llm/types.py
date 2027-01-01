@@ -3,6 +3,10 @@ never against Anthropic SDK types (architecture.md §13.1)."""
 
 from dataclasses import dataclass, field
 
+# Stop reason a model returns when its own safety classifiers decline a request
+# (HTTP 200). Current-generation models can return it; Haiku 4.5 does not.
+REFUSAL_STOP_REASON = "refusal"
+
 
 @dataclass
 class TokenUsage:

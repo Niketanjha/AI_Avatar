@@ -25,6 +25,7 @@ from app.db.repositories.conversations import ConversationRepository
 from app.db.repositories.messages import MessageRepository
 from app.db.session import Database
 from app.graph.router import DEFAULT_PERSONA
+from app.graph.state import TurnRuntime
 from app.guardrails.engine import GuardrailEngine
 from app.guardrails.rules.limits import enforce_limits
 from app.guardrails.verdict import Action
@@ -50,7 +51,11 @@ class TurnContext:
     input_rule_verdicts: dict[str, Any]
     memory_context: str
     replay_payload: dict[str, Any] | None = None
+    mood: str | None = None
+    # Clock origin for every latency figure of the turn: the moment the
+    # request reached prepare_turn (so the pre-stream checks are counted).
     started_monotonic: float = field(default_factory=time.monotonic)
+    prepare_ms: int = 0
 
 
 class ChatService:
@@ -85,6 +90,7 @@ class ChatService:
     async def prepare_turn(
         self, device_id: uuid.UUID, body: ChatRequestBody, request_id: uuid.UUID
     ) -> TurnContext:
+        started = time.monotonic()
         enforce_limits(body.message, self._settings.max_message_bytes)
         await self._rate_limiter.check_and_count(device_id)
         await self._budget.check(device_id)
@@ -105,6 +111,7 @@ class ChatService:
                 input_rule_verdicts={},
                 memory_context="",
                 replay_payload=payload,
+                started_monotonic=started,
             )
 
         try:
@@ -151,6 +158,9 @@ class ChatService:
                 redacted_message=redacted,
                 input_rule_verdicts=rule_verdicts.to_audit(),
                 memory_context=memory_context,
+                mood=body.client.mood if body.client else None,
+                started_monotonic=started,
+                prepare_ms=int((time.monotonic() - started) * 1000),
             )
         except BaseException:
             await self._idempotency.release(device_id, body.turn_id)
@@ -182,6 +192,14 @@ class ChatService:
         first_token_ms: int | None = None
         sentence_index = 0
         crisis_seen = False
+        # Latency breakdown, all in ms since the request arrived.
+        timings: dict[str, int] = {"prepare_ms": ctx.prepare_ms}
+        # Live per-turn objects for the graph (never checkpointed).
+        runtime = TurnRuntime(mood=ctx.mood)
+
+        def elapsed_ms(at: float | None = None) -> int:
+            moment = time.monotonic() if at is None else at
+            return int((moment - ctx.started_monotonic) * 1000)
 
         def meta() -> str:
             nonlocal meta_sent
@@ -205,22 +223,29 @@ class ChatService:
 
         try:
             async for event in self._graph.astream(
-                graph_input, config=config, stream_mode="custom"
+                graph_input, config=config, context=runtime, stream_mode="custom"
             ):
                 etype = event.get("type")
-                if etype == "routing":
+                if etype == "stage":
+                    # First occurrence wins: a fallback model restarting the
+                    # reply must not overwrite when the first attempt began.
+                    timings.setdefault(f"{event['name']}_ms", elapsed_ms(float(event["at"])))
+                elif etype == "routing":
                     persona_id = str(event["persona_id"])
                     if not meta_sent:
                         yield meta()
                 elif etype == "delta":
                     if first_token_ms is None:
-                        first_token_ms = int((time.monotonic() - ctx.started_monotonic) * 1000)
+                        first_token_ms = elapsed_ms()
                     if not meta_sent:
                         yield meta()
                     yield sse("delta", {"text": event["text"]})
                 elif etype == "sentence":
                     if first_token_ms is None:
-                        first_token_ms = int((time.monotonic() - ctx.started_monotonic) * 1000)
+                        first_token_ms = elapsed_ms()
+                    # What the user actually waits for: the first sentence
+                    # cleared to be spoken.
+                    timings.setdefault("first_sentence_ms", elapsed_ms())
                     if not meta_sent:
                         yield meta()
                     sentences.append(str(event["text"]))
@@ -283,10 +308,21 @@ class ChatService:
                 verdicts=verdict_events,
                 outcome=outcome,
                 first_token_ms=first_token_ms,
+                speculative=_speculative_state(runtime),
             )
             await self._record_idempotent(ctx, persona_id, sentences, outcome, usage_total, cost_usd)
             self._schedule_posthoc_check(ctx, persona_id, reply_text)
 
+            timings["total_ms"] = elapsed_ms()
+            log.info(
+                "turn_timings",
+                turn_id=ctx.turn_id,
+                persona=persona_id,
+                model=model_used,
+                outcome=outcome,
+                speculative=_speculative_state(runtime),
+                **timings,
+            )
             if not meta_sent:
                 yield meta()
             yield sse(
@@ -300,7 +336,8 @@ class ChatService:
                         "cache_read_tokens": usage_total.cache_read_tokens,
                     },
                     "cost_usd": round(cost_usd, 6),
-                    "latency_ms": int((time.monotonic() - ctx.started_monotonic) * 1000),
+                    "latency_ms": timings["total_ms"],
+                    "timings": timings,
                 },
             )
         except asyncio.CancelledError:
@@ -314,6 +351,7 @@ class ChatService:
                 verdicts=verdict_events,
                 outcome="cancelled",
                 first_token_ms=first_token_ms,
+                speculative=_speculative_state(runtime),
             )
             await self._idempotency.release(ctx.device_id, ctx.turn_id)
             raise
@@ -328,6 +366,7 @@ class ChatService:
                 verdicts=verdict_events,
                 outcome="error",
                 first_token_ms=first_token_ms,
+                speculative=_speculative_state(runtime),
             )
             await self._idempotency.release(ctx.device_id, ctx.turn_id)
             code, message, retryable = "internal_error", "Something went wrong.", True
@@ -336,6 +375,11 @@ class ChatService:
             if not meta_sent:
                 yield meta()
             yield sse("error", {"code": code, "message": message, "retryable": retryable})
+        finally:
+            # However the turn ended, an early-started model stream that nobody
+            # read must not keep running (and billing) in the background.
+            if runtime.speculative is not None:
+                await runtime.speculative.cancel()
 
     # --- Helpers -----------------------------------------------------------
 
@@ -399,11 +443,16 @@ class ChatService:
         verdicts: list[dict[str, Any]],
         outcome: str,
         first_token_ms: int | None,
+        speculative: str | None = None,
     ) -> None:
         persona = self._registry.get(persona_id) if persona_id else None
         merged_verdicts: dict[str, Any] = dict(ctx.input_rule_verdicts)
         if verdicts:
             merged_verdicts["events"] = verdicts
+        if speculative is not None:
+            # "discarded" = a model call was started and thrown away unread:
+            # its tokens are billed by Anthropic but absent from this row.
+            merged_verdicts["speculative"] = speculative
         await self._audit.record(
             request_id=ctx.request_id,
             device_id=ctx.device_id,
@@ -480,3 +529,11 @@ class ChatService:
         task = asyncio.create_task(check())
         self._background.add(task)
         task.add_done_callback(self._background.discard)
+
+
+def _speculative_state(runtime: TurnRuntime) -> str | None:
+    """None: no early model start this turn. "used": the persona node read it.
+    "discarded": started, then dropped unread (crisis/blocked/cancelled)."""
+    if runtime.speculative is None:
+        return None
+    return "used" if runtime.speculative.consumed else "discarded"

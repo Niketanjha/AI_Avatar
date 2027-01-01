@@ -42,6 +42,13 @@ class CircuitBreaker:
         self._opened_at = None
         self._probing = False
 
+    def record_abandoned(self) -> None:
+        """The call was dropped before it had an outcome (client disconnected,
+        or a speculative start was discarded). Neither a success nor a
+        failure — but a half-open probe slot must be handed back, or every
+        later call would be rejected as "probe in flight" forever."""
+        self._probing = False
+
     def record_failure(self) -> None:
         self._probing = False
         self._consecutive_failures += 1

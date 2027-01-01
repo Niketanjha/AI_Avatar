@@ -30,12 +30,14 @@ RETENTION_INTERVAL_SECONDS = 86_400
 async def init_services(app: FastAPI) -> None:
     settings: Settings = app.state.settings
 
-    adapter = AnthropicAdapter(settings.anthropic_api_key)
+    adapter = AnthropicAdapter(
+        settings.anthropic_api_key, keepalive_seconds=settings.anthropic_keepalive_seconds
+    )
     app.state.adapter = adapter
 
     registry = PersonaRegistry()
     async with app.state.db.session() as session:
-        await registry.load(session)
+        await registry.load(session, settings.persona_model_overrides)
     app.state.registry = registry
 
     engine = GuardrailEngine(
@@ -43,6 +45,7 @@ async def init_services(app: FastAPI) -> None:
         settings.utility_model,
         registry.system_prompt("crisis"),
         registry.system_prompt("safety"),
+        settings.utility_refusal_fallback_model or None,
     )
     app.state.guardrails = engine
 
