@@ -3,6 +3,9 @@ package com.example.avatar.tts
 import java.io.File
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import kotlin.math.PI
+import kotlin.math.cos
+import kotlin.math.sin
 
 /** Minimal WAV read/resample/write for the TTS→Duix bridge. PCM16 only. */
 object WavUtil {
@@ -92,19 +95,57 @@ object WavUtil {
     fun resampleChunkTo16k(pcm: ShortArray, fromRate: Int): ShortArray =
         if (fromRate == TARGET_RATE) pcm else resample(pcm, fromRate, TARGET_RATE)
 
+    /**
+     * Linear-interpolation resampler. When going down in rate the input is
+     * low-passed first: without that, everything above half the new rate
+     * (the hiss of "s" and "sh") folds back as harsh noise.
+     */
     private fun resample(pcm: ShortArray, from: Int, to: Int): ShortArray {
+        val source = if (from > to) lowPass(pcm, from, to) else FloatArray(pcm.size) { pcm[it].toFloat() }
         val outLen = (pcm.size.toLong() * to / from).toInt()
         val out = ShortArray(outLen)
         val ratio = from.toDouble() / to
         for (i in out.indices) {
             val src = i * ratio
-            val i0 = src.toInt().coerceAtMost(pcm.size - 1)
-            val i1 = (i0 + 1).coerceAtMost(pcm.size - 1)
+            val i0 = src.toInt().coerceAtMost(source.size - 1)
+            val i1 = (i0 + 1).coerceAtMost(source.size - 1)
             val frac = src - i0
-            out[i] = ((pcm[i0] * (1 - frac)) + (pcm[i1] * frac)).toInt().toShort()
+            out[i] = ((source[i0] * (1 - frac)) + (source[i1] * frac))
+                .coerceIn(Short.MIN_VALUE.toDouble(), Short.MAX_VALUE.toDouble()).toInt().toShort()
         }
         return out
     }
+
+    /**
+     * Hamming-windowed sinc low-pass centred just under half of [to]. The
+     * tap count grows with the rate ratio so the roll-off is about 0.8 kHz
+     * wide whatever the source rate.
+     */
+    private fun lowPass(pcm: ShortArray, from: Int, to: Int): FloatArray {
+        val taps = (FILTER_TAPS_PER_RATIO * from / to) or 1 // odd, so the filter adds no shift
+        val half = taps / 2
+        val cutoff = CUTOFF_OF_TARGET * to / from // cycles per source sample
+        val kernel = DoubleArray(taps) { n ->
+            val k = n - half
+            val sinc = if (k == 0) 2 * cutoff else sin(2 * PI * cutoff * k) / (PI * k)
+            sinc * (0.54 - 0.46 * cos(2 * PI * n / (taps - 1)))
+        }
+        val gain = kernel.sum()
+        for (n in kernel.indices) kernel[n] /= gain
+
+        val out = FloatArray(pcm.size)
+        for (i in pcm.indices) {
+            var acc = 0.0
+            val lo = maxOf(0, i - half)
+            val hi = minOf(pcm.size - 1, i + half)
+            for (j in lo..hi) acc += pcm[j] * kernel[j - i + half]
+            out[i] = acc.toFloat()
+        }
+        return out
+    }
+
+    private const val FILTER_TAPS_PER_RATIO = 64
+    private const val CUTOFF_OF_TARGET = 0.47 // of the target rate: 7.5 kHz for 16 kHz
 
     fun writeWav(file: File, pcm: ShortArray, sampleRate: Int) {
         val dataSize = pcm.size * 2

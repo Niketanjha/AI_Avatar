@@ -72,6 +72,15 @@ class UpstreamUnavailable(BrainError):
     client_message = "I'm having trouble thinking right now. Please try again."
 
 
+class ModelRefused(UpstreamUnavailable):
+    """The model's own safety classifiers declined the request (HTTP 200,
+    `stop_reason: "refusal"`). A subclass of UpstreamUnavailable so every
+    existing call site degrades as it does for an outage; call sites that can
+    do better (guardrail checks retry on another model) catch this first."""
+
+    code = "upstream_unavailable"
+
+
 class GuardrailBlocked(BrainError):
     """Input rejected by guardrails; carries the category for auditing."""
 

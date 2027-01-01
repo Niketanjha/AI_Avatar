@@ -8,7 +8,10 @@ per-turn accounting never leaks across checkpointed turns.
 """
 
 import operator
+from dataclasses import dataclass
 from typing import Annotated, Any, TypedDict
+
+from app.graph.speculative import SpeculativeReply
 
 
 class TurnState(TypedDict, total=False):
@@ -27,3 +30,17 @@ class TurnState(TypedDict, total=False):
     gate_decision: str  # "crisis" | "blocked" | persona id
     persona_id: str
     outcome: str
+
+
+@dataclass
+class TurnRuntime:
+    """Per-turn run context, handed to the graph as `context=`. Holds what must
+    NOT be checkpointed with TurnState: live objects, and hints that shape one
+    reply without becoming part of the stored conversation."""
+
+    # Detected-emotion hint from the client (e.g. "happy"); sent to the model
+    # on this turn's user message only.
+    mood: str | None = None
+    # Persona model stream started before the input gate decided (see
+    # speculative.py). None when speculation is off or did not apply.
+    speculative: SpeculativeReply | None = None

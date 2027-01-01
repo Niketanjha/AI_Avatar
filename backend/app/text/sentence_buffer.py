@@ -7,10 +7,12 @@ output guardrails inspect (architecture.md §6, §11).
 
 import re
 
-# A sentence ends at . ! ? or … when followed by whitespace. Common
-# abbreviations and decimals are protected by requiring the char before the
-# terminator not to be part of a known short abbreviation.
-_BOUNDARY = re.compile(r"([.!?…]+)(\s+)")
+# A sentence ends at . ! ? … or the Devanagari danda (। ॥ — Hindi's full stop)
+# when followed by whitespace. Common abbreviations and decimals are protected
+# by requiring the char before the terminator not to be part of a known short
+# abbreviation. Without the danda a Hindi reply would be one "sentence" that
+# only reaches TTS when the whole reply has finished.
+_BOUNDARY = re.compile(r"([.!?…।॥]+)(\s+)")
 _ABBREVIATIONS = {"mr", "mrs", "ms", "dr", "st", "vs", "e.g", "i.e", "etc"}
 
 

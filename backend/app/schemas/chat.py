@@ -6,6 +6,9 @@ from pydantic import BaseModel, Field
 class ClientContext(BaseModel):
     locale: str | None = Field(default=None, max_length=16)
     app_version: str | None = Field(default=None, max_length=32)
+    # Detected-emotion hint from on-device speech recognition (e.g. "happy").
+    # Letters only: it is placed into the model's view of the user message.
+    mood: str | None = Field(default=None, max_length=16, pattern=r"^[A-Za-z]+$")
 
 
 class ChatRequestBody(BaseModel):

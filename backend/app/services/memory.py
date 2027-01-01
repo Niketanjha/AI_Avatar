@@ -10,7 +10,7 @@ none at all at launch).
 
 import uuid
 
-from app.core.errors import UpstreamUnavailable
+from app.core.errors import ModelRefused, UpstreamUnavailable
 from app.core.logging import get_logger
 from app.db.repositories.conversations import ConversationRepository
 from app.db.repositories.memory import MemoryRepository
@@ -125,6 +125,13 @@ class MemoryService:
                     max_tokens=1024,
                 )
             )
+        except ModelRefused:
+            # Asking again gets the same answer: close the conversation out
+            # with no memory rather than re-sending it on every sweep.
+            log.warning("summarizer_refused", conversation_id=str(conversation_id))
+            async with self._db.session() as session:
+                await ConversationRepository(session).set_status(conversation_id, "summarized")
+            return
         except UpstreamUnavailable:
             log.warning("summarizer_unavailable", conversation_id=str(conversation_id))
             return  # stays active; retried next sweep

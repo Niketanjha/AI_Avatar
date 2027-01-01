@@ -13,6 +13,9 @@ class GuardrailProfile:
     sentence_rule_checks: bool = True
     llm_output_mode: str = "async"  # "async" post-hoc | "sync" per-chunk blocking | "off"
     sync_chunk_sentences: int = 3  # chunk size for sync mode
+    # Size of the FIRST sync chunk only. Smaller = the first words are spoken
+    # sooner, at the price of one more safety call on replies longer than it.
+    sync_first_chunk_sentences: int = 3
 
 
 PROFILES: dict[str, GuardrailProfile] = {

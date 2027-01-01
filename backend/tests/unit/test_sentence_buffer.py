@@ -35,3 +35,20 @@ def test_question_and_ellipsis() -> None:
     buffer = SentenceBuffer()
     out = buffer.push("Really? Well… maybe. ")
     assert out == ["Really?", "Well…", "maybe."]
+
+
+def test_hindi_danda_closes_a_sentence() -> None:
+    # Devanagari uses the danda, not a full stop — each one must release a
+    # sentence to TTS instead of holding the whole reply to the end.
+    buffer = SentenceBuffer()
+    collected: list[str] = []
+    for delta in ["नमस्ते। आप ", "कैसे हैं? मैं ठीक ", "हूँ। चलिए"]:
+        collected.extend(buffer.push(delta))
+    assert collected == ["नमस्ते।", "आप कैसे हैं?", "मैं ठीक हूँ।"]
+    assert buffer.flush() == "चलिए"
+
+
+def test_hinglish_mixed_terminators() -> None:
+    buffer = SentenceBuffer()
+    out = buffer.push("Arre wah! Yeh toh bahut accha hai. बहुत बढ़िया॥ ")
+    assert out == ["Arre wah!", "Yeh toh bahut accha hai.", "बहुत बढ़िया॥"]

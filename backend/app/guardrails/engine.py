@@ -23,11 +23,13 @@ class GuardrailEngine:
         utility_model: str,
         crisis_prompt: str,
         safety_prompt: str,
+        refusal_fallback_model: str | None = None,
     ) -> None:
         self._adapter = adapter
         self._utility_model = utility_model
         self._crisis_prompt = crisis_prompt
         self._safety_prompt = safety_prompt
+        self._refusal_fallback_model = refusal_fallback_model
 
     # --- Input stage -------------------------------------------------------
 
@@ -42,7 +44,11 @@ class GuardrailEngine:
     async def input_llm(self, message: str) -> tuple[CheckVerdict, TokenUsage]:
         """Crisis/abuse classification — runs for every persona, every turn."""
         return await llm_checks.classify_input(
-            self._adapter, self._utility_model, self._crisis_prompt, message
+            self._adapter,
+            self._utility_model,
+            self._crisis_prompt,
+            message,
+            self._refusal_fallback_model,
         )
 
     # --- Output stage ------------------------------------------------------
@@ -57,5 +63,9 @@ class GuardrailEngine:
     async def output_llm(self, text: str) -> tuple[CheckVerdict, TokenUsage]:
         """Full/chunk safety review on the utility tier."""
         return await llm_checks.safety_check_output(
-            self._adapter, self._utility_model, self._safety_prompt, text
+            self._adapter,
+            self._utility_model,
+            self._safety_prompt,
+            text,
+            self._refusal_fallback_model,
         )

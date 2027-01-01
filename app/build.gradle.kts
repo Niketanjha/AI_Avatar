@@ -1,5 +1,3 @@
-import java.util.Properties
-
 plugins {
     alias(libs.plugins.android.application)
     alias(libs.plugins.kotlin.compose)
@@ -27,22 +25,22 @@ android {
         }
 
         // Where the Duix model zips are served from. Dev: local HTTP server
-        // reachable via `adb reverse tcp:8000 tcp:8000`. Later: CDN base URL.
+        // on PC port 8001, reached via `adb reverse tcp:8000 tcp:8001` (the
+        // backend owns PC port 8000). Later: CDN base URL.
         buildConfigField(
             "String",
             "MODEL_BASE_URL",
             "\"${providers.gradleProperty("modelBaseUrl").getOrElse("http://127.0.0.1:8000")}\"",
         )
 
-        // Claude API key from local.properties (gitignored). Empty = use
-        // the on-device Gemma model instead of the cloud LLM.
-        val localProps = Properties()
-        rootProject.file("local.properties").takeIf { it.exists() }
-            ?.inputStream()?.use { localProps.load(it) }
+        // Where the AvatarLLM backend (backend/ in this repo) is reached.
+        // Dev: `adb reverse tcp:8080 tcp:8000` maps this to the backend on
+        // the PC. Wi-Fi or hosted: -PbrainBaseUrl=http://<host>:<port>.
+        // The app holds no model API key; the backend does.
         buildConfigField(
             "String",
-            "ANTHROPIC_API_KEY",
-            "\"${localProps.getProperty("anthropicApiKey") ?: ""}\"",
+            "BRAIN_BASE_URL",
+            "\"${providers.gradleProperty("brainBaseUrl").getOrElse("http://127.0.0.1:8080")}\"",
         )
     }
 
@@ -74,7 +72,7 @@ android {
 dependencies {
     implementation(project(":duix-sdk"))
     implementation(files("libs/sherpa-onnx-static-link-onnxruntime-1.13.4.aar"))
-    implementation(libs.anthropic.java)
+    implementation(libs.okhttp)
     implementation(libs.androidx.lifecycle.runtime.compose)
     implementation(platform(libs.androidx.compose.bom))
     implementation(libs.androidx.activity.compose)
@@ -85,6 +83,9 @@ dependencies {
     implementation(libs.androidx.core.ktx)
     implementation(libs.androidx.lifecycle.runtime.ktx)
     testImplementation(libs.junit)
+    testImplementation(libs.okhttp.mockwebserver)
+    // android.jar's org.json is stubs only on the JVM; this is the real one.
+    testImplementation(libs.json)
     androidTestImplementation(platform(libs.androidx.compose.bom))
     androidTestImplementation(libs.androidx.compose.ui.test.junit4)
     androidTestImplementation(libs.androidx.espresso.core)
